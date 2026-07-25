@@ -147,6 +147,58 @@ function splitTensorDataset(
   return { trainXs, trainYs, validationXs, validationYs };
 }
 
+function activationStats(values) {
+  if (!values.length) {
+    return {
+      min: 0,
+      max: 0,
+      mean: 0,
+      standardDeviation: 0,
+      zeroRatio: 1,
+    };
+  }
+  let min = Infinity;
+  let max = -Infinity;
+  let sum = 0;
+  let zeroCount = 0;
+  for (const value of values) {
+    min = Math.min(min, value);
+    max = Math.max(max, value);
+    sum += value;
+    if (Math.abs(value) < 1e-6) zeroCount += 1;
+  }
+  const mean = sum / values.length;
+  let variance = 0;
+  for (const value of values) variance += (value - mean) ** 2;
+  return {
+    min,
+    max,
+    mean,
+    standardDeviation: Math.sqrt(variance / values.length),
+    zeroRatio: zeroCount / values.length,
+  };
+}
+
+function traceSequentialModel(model, inputTensor) {
+  let current = inputTensor;
+  const layers = [];
+  for (const layer of model.layers) {
+    current = layer.apply(current, { training: false });
+    if (Array.isArray(current)) {
+      [current] = current;
+    }
+    const values = Array.from(current.dataSync());
+    layers.push({
+      name: layer.name,
+      type: layer.getClassName?.() ?? layer.constructor?.name ?? "Layer",
+      shape: current.shape.slice(1),
+      values,
+      stats: activationStats(values),
+    });
+  }
+  return layers;
+}
+
 export class TfClassifierSession {
   constructor(tf, family, layers, config = {}) {
     const {
@@ -186,6 +238,7 @@ export class TfClassifierSession {
     this.busy = false;
     this.disposed = false;
     this.disposeRequested = false;
+    this.activationCache = null;
     this.compile();
   }
 
@@ -248,11 +301,58 @@ export class TfClassifierSession {
     };
   }
 
+  probeCount() {
+    return this.data.validationXs.shape[0];
+  }
+
+  activationSnapshot(sampleIndex = 0) {
+    const count = this.probeCount();
+    const normalizedIndex = Math.max(
+      0,
+      Math.min(count - 1, Math.floor(Number(sampleIndex) || 0)),
+    );
+    const cacheKey = `${this.epoch}:${normalizedIndex}`;
+    if (this.activationCache?.key === cacheKey) {
+      return this.activationCache.snapshot;
+    }
+    const snapshot = this.tf.tidy(() => {
+      const offsets = [
+        normalizedIndex,
+        ...Array(this.data.validationXs.rank - 1).fill(0),
+      ];
+      const sizes = [1, ...this.data.validationXs.shape.slice(1)];
+      const sample = this.data.validationXs.slice(offsets, sizes);
+      const targetTensor = this.data.validationYs.slice(
+        [normalizedIndex, 0],
+        [1, 1],
+      );
+      const inputValues = Array.from(sample.dataSync());
+      const layers = traceSequentialModel(this.model, sample);
+      return {
+        family: this.family,
+        epoch: this.epoch,
+        sampleIndex: normalizedIndex,
+        sampleCount: count,
+        input: {
+          shape: this.inputShape.slice(),
+          values: inputValues,
+          stats: activationStats(inputValues),
+        },
+        target: targetTensor.dataSync()[0],
+        prediction: layers.at(-1)?.values[0] ?? NaN,
+        layers,
+      };
+    });
+    this.activationCache = { key: cacheKey, snapshot };
+    return snapshot;
+  }
+
   disposeResources() {
     if (this.disposed) return;
     this.disposed = true;
     this.model.dispose();
     this.optimizer?.dispose?.();
+    this.activationCache = null;
     for (const tensor of Object.values(this.data)) tensor?.dispose?.();
   }
 
@@ -277,6 +377,13 @@ function sampleRealPoints(tf, count, seedOffset = 0) {
   return tf.tensor2d(values, [count, 2]);
 }
 
+function fixedGanNoise(sampleIndex) {
+  const index = Math.max(0, Math.floor(Number(sampleIndex) || 0));
+  return Array.from({ length: 4 }, (_, offset) =>
+    Math.sin((index + 1) * (offset + 1) * 1.618),
+  );
+}
+
 export class GanTrainingSession {
   constructor(tf, branches, config = {}) {
     const { models, ...trainingConfig } = config;
@@ -293,6 +400,7 @@ export class GanTrainingSession {
     this.history = [];
     this.epoch = 0;
     this.busy = false;
+    this.activationCache = null;
     this.compile();
   }
 
@@ -386,10 +494,63 @@ export class GanTrainingSession {
     });
   }
 
+  probeCount() {
+    return 16;
+  }
+
+  activationSnapshot(branch = "generator", sampleIndex = 0) {
+    const selectedBranch = branch === "discriminator"
+      ? "discriminator"
+      : "generator";
+    const normalizedIndex = Math.max(
+      0,
+      Math.min(this.probeCount() - 1, Math.floor(Number(sampleIndex) || 0)),
+    );
+    const cacheKey = `${this.epoch}:${selectedBranch}:${normalizedIndex}`;
+    if (this.activationCache?.key === cacheKey) {
+      return this.activationCache.snapshot;
+    }
+    const snapshot = this.tf.tidy(() => {
+      const noiseValues = fixedGanNoise(normalizedIndex);
+      const noise = this.tf.tensor2d(noiseValues, [1, 4]);
+      let model = this.generator;
+      let inputTensor = noise;
+      let inputValues = noiseValues;
+      let inputShape = [4];
+      if (selectedBranch === "discriminator") {
+        const generated = this.generator.predict(noise);
+        inputValues = Array.from(generated.dataSync());
+        inputTensor = generated;
+        inputShape = [2];
+        model = this.discriminator;
+      }
+      const layers = traceSequentialModel(model, inputTensor);
+      return {
+        family: "gan",
+        branch: selectedBranch,
+        epoch: this.epoch,
+        sampleIndex: normalizedIndex,
+        sampleCount: this.probeCount(),
+        noise: noiseValues,
+        input: {
+          shape: inputShape,
+          values: inputValues,
+          stats: activationStats(inputValues),
+        },
+        target: selectedBranch === "discriminator" ? 0 : null,
+        prediction: layers.at(-1)?.values[0] ?? NaN,
+        layers,
+      };
+    });
+    this.activationCache = { key: cacheKey, snapshot };
+    return snapshot;
+  }
+
   dispose() {
     this.generator.dispose();
     this.discriminator.dispose();
     this.generatorOptimizer?.dispose?.();
     this.discriminatorOptimizer?.dispose?.();
+    this.activationCache = null;
   }
 }

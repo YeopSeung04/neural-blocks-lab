@@ -99,6 +99,10 @@ cp deploy/gcp/runtime.env.example deploy/gcp/runtime.env
 - CNN 8x8 선 방향 이미지 분류 실시간 학습
 - RNN 12-step 상승/하락 시계열 분류 실시간 학습
 - GAN 2차원 원형 데이터 adversarial training
+- CNN 레이어별 실제 feature map 및 채널 활성값
+- RNN 입력 시계열과 time-step별 hidden state
+- GAN 고정 noise 샘플의 Generator / Discriminator 레이어 활성값
+- 검사 샘플과 레이어 선택, activation 통계 및 histogram
 - GAN 목표 분포와 생성 샘플 실시간 비교
 - 5단계 Dataset Setup Wizard: Source, Schema, Process, Split, Inspect
 - CSV 표 데이터 업로드와 다중 feature / target 컬럼 매핑
@@ -501,6 +505,6 @@ NBL_TEST_POSTGRES_RESET=1 \
 - 입력과 출력 tensor shape
 - 파라미터 수
 
-`tf-training-test.mjs`는 CNN/RNN의 실제 손실 감소와 validation accuracy, 업로드 RNN의 명시적 chronological tensor split, GAN의 유한한 Generator/Discriminator loss, 학습 중 모델 교체 시 지연된 메모리 해제를 검증합니다.
+`tf-training-test.mjs`는 CNN/RNN의 실제 손실 감소와 validation accuracy, 레이어별 activation snapshot, 업로드 RNN의 명시적 chronological tensor split, GAN Generator/Discriminator의 activation shape와 유한한 loss, 학습 중 모델 교체 시 지연된 메모리 해제를 검증합니다.
 
 `server_test.py`는 CPU/RAM/GPU 시스템 metric 응답 구조와 값 범위를 검증합니다.

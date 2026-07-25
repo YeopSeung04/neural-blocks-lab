@@ -18,6 +18,13 @@ for (const family of ["cnn", "rnn"]) {
   const last = session.metrics();
   assert.ok(Number.isFinite(first.trainLoss));
   assert.ok(last.trainLoss < first.trainLoss, `${family} loss should decrease`);
+  const activation = session.activationSnapshot(0);
+  assert.equal(activation.family, family);
+  assert.equal(activation.sampleIndex, 0);
+  assert.equal(activation.layers.length, session.model.layers.length);
+  assert.ok(activation.layers.every((layer) =>
+    layer.values.every(Number.isFinite)));
+  assert.ok(Number.isFinite(activation.prediction));
   console.log(
     `${family}: loss ${first.trainLoss.toFixed(4)} -> ${last.trainLoss.toFixed(4)}, ` +
       `val accuracy ${(last.validationAccuracy * 100).toFixed(1)}%`,
@@ -87,6 +94,16 @@ const ganMetrics = gan.metrics();
 assert.ok(Number.isFinite(ganMetrics.trainLoss));
 assert.ok(Number.isFinite(ganMetrics.validationLoss));
 assert.equal(gan.generatedPoints(8).length, 8);
+const generatorActivation = gan.activationSnapshot("generator", 2);
+const discriminatorActivation = gan.activationSnapshot("discriminator", 2);
+assert.deepEqual(generatorActivation.input.shape, [4]);
+assert.deepEqual(generatorActivation.layers.at(-1).shape, [2]);
+assert.deepEqual(discriminatorActivation.input.shape, [2]);
+assert.deepEqual(discriminatorActivation.layers.at(-1).shape, [1]);
+assert.ok(generatorActivation.layers.every((layer) =>
+  layer.values.every(Number.isFinite)));
+assert.ok(discriminatorActivation.layers.every((layer) =>
+  layer.values.every(Number.isFinite)));
 console.log(
   `gan: generator loss ${ganMetrics.trainLoss.toFixed(4)}, ` +
     `discriminator loss ${ganMetrics.validationLoss.toFixed(4)}`,

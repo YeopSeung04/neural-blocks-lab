@@ -15,7 +15,7 @@ import {
 import {
   GanTrainingSession,
   TfClassifierSession,
-} from "./tf-training.mjs";
+} from "./tf-training.mjs?v=20260725-4";
 import { mountEducationWorkspace } from "./education-ui.mjs";
 import {
   parseCsvText,
@@ -105,6 +105,11 @@ const elements = {
   validationAccuracy: document.getElementById("validationAccuracy"),
   primaryVisualTitle: document.getElementById("primaryVisualTitle"),
   primaryVisualDescription: document.getElementById("primaryVisualDescription"),
+  advancedProbeControls: document.getElementById("advancedProbeControls"),
+  advancedProbeLabel: document.getElementById("advancedProbeLabel"),
+  advancedProbeIndex: document.getElementById("advancedProbeIndex"),
+  advancedProbeIndexValue: document.getElementById("advancedProbeIndexValue"),
+  advancedLayerSelect: document.getElementById("advancedLayerSelect"),
   networkVisualTitle: document.getElementById("networkVisualTitle"),
   networkVisualDescription: document.getElementById("networkVisualDescription"),
   lossVisualTitle: document.getElementById("lossVisualTitle"),
@@ -159,6 +164,11 @@ let compiledAdvancedModels = null;
 let advancedCompileInfo = null;
 let advancedTrainingSession = null;
 let advancedTrainingPending = false;
+let advancedProbeIndex = 0;
+let advancedLayerIndex = 0;
+let advancedLayerOptionsKey = "";
+let advancedLayerHitTargets = [];
+let lastAdvancedActivationSnapshot = null;
 let parsedUpload = null;
 let uploadedDataName = "";
 let selectedImageFiles = [];
@@ -466,6 +476,7 @@ function disposeAdvancedTrainingSession() {
   advancedTrainingSession?.dispose?.();
   advancedTrainingSession = null;
   advancedTrainingPending = false;
+  lastAdvancedActivationSnapshot = null;
 }
 
 function createAdvancedTrainingSession() {
@@ -493,6 +504,10 @@ function createAdvancedTrainingSession() {
           : null,
         inputShape: advancedInputShape(),
       });
+  advancedProbeIndex = 0;
+  advancedLayerIndex = 0;
+  advancedLayerOptionsKey = "";
+  lastAdvancedActivationSnapshot = null;
 }
 
 function compileAdvancedArchitecture() {
@@ -695,6 +710,10 @@ function rebuildModel({ preserveRunning = false } = {}) {
   disposeCompiledAdvancedModels();
   disposeAdvancedTrainingSession();
   advancedCompileInfo = null;
+  advancedProbeIndex = 0;
+  advancedLayerIndex = 0;
+  advancedLayerOptionsKey = "";
+  advancedLayerHitTargets = [];
   const wasRunning = preserveRunning && running;
   session = new TrainingSession(currentConfig());
   running = wasRunning;
@@ -723,8 +742,11 @@ function setAdvancedEngineState() {
   const advanced = isAdvancedFamily();
   const family = elements.modelFamily.value;
   const datasetOptions = [...elements.datasetType.options];
+  document.body.classList.toggle("advanced-mode", advanced);
   elements.engineBadge.textContent = advanced ? "TF.js live engine" : "Live engine";
   elements.branchTabs.hidden = family !== "gan";
+  elements.advancedProbeControls.hidden =
+    !advanced || Boolean(advancedCompileInfo?.error);
   elements.branchTabs.querySelectorAll("button").forEach((button) => {
     button.classList.toggle("active", button.dataset.branch === activeGanBranch);
   });
@@ -1750,6 +1772,482 @@ function drawShapePipeline() {
   });
 }
 
+function signedActivationColor(value, scale) {
+  const strength = Math.min(1, Math.abs(value) / Math.max(1e-8, scale));
+  if (value >= 0) {
+    return `rgb(${Math.round(18 + strength * 38)}, ` +
+      `${Math.round(43 + strength * 165)}, ` +
+      `${Math.round(52 + strength * 130)})`;
+  }
+  return `rgb(${Math.round(47 + strength * 185)}, ` +
+    `${Math.round(37 + strength * 52)}, ` +
+    `${Math.round(45 + strength * 42)})`;
+}
+
+function drawTensorMap(context, values, shape, channel, x, y, width, height) {
+  const rows = shape[0] ?? 1;
+  const columns = shape[1] ?? 1;
+  const channels = shape[2] ?? 1;
+  const selectedChannel = Math.max(0, Math.min(channels - 1, channel));
+  let scale = 0;
+  for (let row = 0; row < rows; row += 1) {
+    for (let column = 0; column < columns; column += 1) {
+      const index = (row * columns + column) * channels + selectedChannel;
+      scale = Math.max(scale, Math.abs(values[index] ?? 0));
+    }
+  }
+  const cellWidth = width / Math.max(1, columns);
+  const cellHeight = height / Math.max(1, rows);
+  for (let row = 0; row < rows; row += 1) {
+    for (let column = 0; column < columns; column += 1) {
+      const index = (row * columns + column) * channels + selectedChannel;
+      context.fillStyle = signedActivationColor(values[index] ?? 0, scale);
+      context.fillRect(
+        x + column * cellWidth,
+        y + row * cellHeight,
+        Math.ceil(cellWidth) + 0.3,
+        Math.ceil(cellHeight) + 0.3,
+      );
+    }
+  }
+  context.strokeStyle = "rgba(255,255,255,0.28)";
+  context.lineWidth = 1;
+  context.strokeRect(x, y, width, height);
+}
+
+function drawActivationBars(context, values, x, y, width, height) {
+  const indices = displayedIndices(values.length, 36);
+  const sampled = indices.map((index) => values[index] ?? 0);
+  const minimum = Math.min(0, ...sampled);
+  const maximum = Math.max(0, ...sampled);
+  const span = Math.max(1e-8, maximum - minimum);
+  const zeroY = y + height - (0 - minimum) / span * height;
+  const gap = 2;
+  const barWidth = Math.max(2, width / Math.max(1, sampled.length) - gap);
+  context.strokeStyle = "rgba(255,255,255,0.22)";
+  context.beginPath();
+  context.moveTo(x, zeroY);
+  context.lineTo(x + width, zeroY);
+  context.stroke();
+  sampled.forEach((value, index) => {
+    const valueY = y + height - (value - minimum) / span * height;
+    context.fillStyle = value >= 0 ? "#39d0c7" : "#ff7c78";
+    context.fillRect(
+      x + index * width / Math.max(1, sampled.length),
+      Math.min(valueY, zeroY),
+      barWidth,
+      Math.max(1, Math.abs(zeroY - valueY)),
+    );
+  });
+}
+
+function drawSequenceLine(context, values, shape, x, y, width, height) {
+  const steps = shape[0] ?? values.length;
+  const features = shape[1] ?? 1;
+  const series = Array.from({ length: steps }, (_, step) =>
+    values[step * features] ?? 0,
+  );
+  const minimum = Math.min(...series);
+  const maximum = Math.max(...series);
+  const span = Math.max(1e-8, maximum - minimum);
+  context.strokeStyle = "rgba(255,255,255,0.1)";
+  for (let row = 0; row <= 3; row += 1) {
+    const gridY = y + row * height / 3;
+    context.beginPath();
+    context.moveTo(x, gridY);
+    context.lineTo(x + width, gridY);
+    context.stroke();
+  }
+  context.strokeStyle = "#67a9ff";
+  context.lineWidth = 2.2;
+  context.beginPath();
+  series.forEach((value, index) => {
+    const pointX = x + index / Math.max(1, series.length - 1) * width;
+    const pointY = y + height - (value - minimum) / span * height;
+    if (index === 0) context.moveTo(pointX, pointY);
+    else context.lineTo(pointX, pointY);
+  });
+  context.stroke();
+}
+
+function drawSequenceHeatmap(context, values, shape, x, y, width, height) {
+  const steps = shape[0] ?? 1;
+  const units = shape[1] ?? 1;
+  const scale = Math.max(1e-8, ...values.map((value) => Math.abs(value)));
+  const cellWidth = width / Math.max(1, steps);
+  const cellHeight = height / Math.max(1, units);
+  for (let step = 0; step < steps; step += 1) {
+    for (let unit = 0; unit < units; unit += 1) {
+      context.fillStyle = signedActivationColor(
+        values[step * units + unit] ?? 0,
+        scale,
+      );
+      context.fillRect(
+        x + step * cellWidth,
+        y + unit * cellHeight,
+        Math.ceil(cellWidth) + 0.3,
+        Math.ceil(cellHeight) + 0.3,
+      );
+    }
+  }
+  context.strokeStyle = "rgba(255,255,255,0.28)";
+  context.strokeRect(x, y, width, height);
+}
+
+function drawCnnFeatureMaps(snapshot, selectedLayer) {
+  const { context, width, height } = resizeCanvas(elements.decisionCanvas);
+  context.clearRect(0, 0, width, height);
+  context.fillStyle = "#0f151c";
+  context.fillRect(0, 0, width, height);
+
+  const padding = 18;
+  const inputWidth = Math.min(180, width * 0.26);
+  const inputSize = Math.min(inputWidth, height - 82);
+  context.fillStyle = "#c8d3e6";
+  context.font = "bold 12px system-ui";
+  context.fillText("Input image", padding, 28);
+  drawTensorMap(
+    context,
+    snapshot.input.values,
+    snapshot.input.shape,
+    0,
+    padding,
+    42,
+    inputSize,
+    inputSize,
+  );
+
+  const detailX = padding + inputWidth + 24;
+  const detailWidth = Math.max(80, width - detailX - padding);
+  context.fillStyle = "#c8d3e6";
+  context.fillText(
+    `${selectedLayer.name} · ${formatShape(selectedLayer.shape)}`,
+    detailX,
+    28,
+  );
+
+  if (selectedLayer.shape.length === 3) {
+    const channels = selectedLayer.shape[2];
+    const shownChannels = Math.min(6, channels);
+    const columns = detailWidth > 420 ? 3 : 2;
+    const rows = Math.ceil(shownChannels / columns);
+    const gap = 16;
+    const mapWidth = (detailWidth - gap * (columns - 1)) / columns;
+    const mapHeight = Math.min(
+      mapWidth,
+      (height - 82 - gap * (rows - 1)) / rows,
+    );
+    for (let channel = 0; channel < shownChannels; channel += 1) {
+      const column = channel % columns;
+      const row = Math.floor(channel / columns);
+      const x = detailX + column * (mapWidth + gap);
+      const y = 46 + row * (mapHeight + gap + 14);
+      drawTensorMap(
+        context,
+        selectedLayer.values,
+        selectedLayer.shape,
+        channel,
+        x,
+        y,
+        mapWidth,
+        mapHeight,
+      );
+      context.fillStyle = "#8291a1";
+      context.font = "10px ui-monospace, monospace";
+      context.fillText(`channel ${channel + 1}`, x, y + mapHeight + 12);
+    }
+    if (channels > shownChannels) {
+      context.fillStyle = "#8291a1";
+      context.fillText(
+        `+${channels - shownChannels} channels`,
+        detailX,
+        height - 14,
+      );
+    }
+  } else {
+    drawActivationBars(
+      context,
+      selectedLayer.values,
+      detailX,
+      54,
+      detailWidth,
+      Math.max(80, height - 92),
+    );
+  }
+}
+
+function drawRnnHiddenState(snapshot, selectedLayer) {
+  const { context, width, height } = resizeCanvas(elements.decisionCanvas);
+  context.clearRect(0, 0, width, height);
+  context.fillStyle = "#0f151c";
+  context.fillRect(0, 0, width, height);
+  const padding = 22;
+  context.fillStyle = "#c8d3e6";
+  context.font = "bold 12px system-ui";
+  context.fillText(
+    `Input sequence · ${formatShape(snapshot.input.shape)}`,
+    padding,
+    26,
+  );
+  drawSequenceLine(
+    context,
+    snapshot.input.values,
+    snapshot.input.shape,
+    padding,
+    42,
+    width - padding * 2,
+    92,
+  );
+
+  context.fillStyle = "#c8d3e6";
+  context.fillText(
+    `${selectedLayer.name} · ${formatShape(selectedLayer.shape)}`,
+    padding,
+    166,
+  );
+  const visualY = 182;
+  const visualHeight = Math.max(80, height - visualY - 34);
+  if (selectedLayer.shape.length === 2) {
+    drawSequenceHeatmap(
+      context,
+      selectedLayer.values,
+      selectedLayer.shape,
+      padding,
+      visualY,
+      width - padding * 2,
+      visualHeight,
+    );
+    context.fillStyle = "#8291a1";
+    context.font = "10px system-ui";
+    context.fillText("time step ->", width - 86, height - 10);
+  } else {
+    drawActivationBars(
+      context,
+      selectedLayer.values,
+      padding,
+      visualY,
+      width - padding * 2,
+      visualHeight,
+    );
+    context.fillStyle = "#8291a1";
+    context.font = "10px system-ui";
+    context.fillText(
+      "returnSequences=false: 마지막 hidden state",
+      padding,
+      height - 10,
+    );
+  }
+}
+
+function drawActivationHistogram(context, values, x, y, width, height) {
+  if (!values.length) return;
+  const minimum = Math.min(...values);
+  const maximum = Math.max(...values);
+  const span = Math.max(1e-8, maximum - minimum);
+  const binCount = Math.min(20, Math.max(8, Math.ceil(Math.sqrt(values.length))));
+  const bins = Array(binCount).fill(0);
+  for (const value of values) {
+    const index = Math.min(
+      binCount - 1,
+      Math.floor((value - minimum) / span * binCount),
+    );
+    bins[index] += 1;
+  }
+  const maximumBin = Math.max(...bins, 1);
+  const gap = 2;
+  const barWidth = width / binCount;
+  bins.forEach((count, index) => {
+    const barHeight = count / maximumBin * height;
+    const center = minimum + (index + 0.5) / binCount * span;
+    context.fillStyle = center >= 0 ? "#39d0c7" : "#ff7c78";
+    context.fillRect(
+      x + index * barWidth,
+      y + height - barHeight,
+      Math.max(1, barWidth - gap),
+      barHeight,
+    );
+  });
+  context.strokeStyle = "rgba(255,255,255,0.25)";
+  context.strokeRect(x, y, width, height);
+  context.fillStyle = "#8291a1";
+  context.font = "10px ui-monospace, monospace";
+  context.fillText(minimum.toFixed(3), x, y + height + 14);
+  context.textAlign = "right";
+  context.fillText(maximum.toFixed(3), x + width, y + height + 14);
+  context.textAlign = "left";
+}
+
+function drawAdvancedActivationInspector(snapshot, selectedLayer) {
+  const { context, width, height } = resizeCanvas(elements.networkCanvas);
+  context.clearRect(0, 0, width, height);
+  context.fillStyle = "#0f151c";
+  context.fillRect(0, 0, width, height);
+  advancedLayerHitTargets = [];
+
+  const padding = 12;
+  const listWidth = Math.min(220, width * 0.43);
+  const maximumVisibleLayers = Math.max(
+    1,
+    Math.floor((height - padding * 2) / 30),
+  );
+  const visibleLayerIndices = displayedIndices(
+    snapshot.layers.length,
+    maximumVisibleLayers,
+  );
+  if (!visibleLayerIndices.includes(advancedLayerIndex)) {
+    visibleLayerIndices[visibleLayerIndices.length - 1] = advancedLayerIndex;
+    visibleLayerIndices.sort((left, right) => left - right);
+  }
+  const rowHeight = Math.max(
+    30,
+    Math.min(48, (height - padding * 2) / visibleLayerIndices.length),
+  );
+  visibleLayerIndices.forEach((index, visibleIndex) => {
+    const layer = snapshot.layers[index];
+    const x = padding;
+    const y = padding + visibleIndex * rowHeight;
+    const selected = index === advancedLayerIndex;
+    context.fillStyle = selected ? "#183c3d" : "#17202a";
+    context.strokeStyle = selected ? "#39d0c7" : "#334253";
+    context.lineWidth = selected ? 2 : 1;
+    context.fillRect(x, y, listWidth, rowHeight - 5);
+    context.strokeRect(x, y, listWidth, rowHeight - 5);
+    context.fillStyle = selected ? "#e2fffc" : "#c8d3e6";
+    context.font = "bold 10px system-ui";
+    context.fillText(layer.name.slice(0, 22), x + 8, y + 14);
+    context.fillStyle = "#8291a1";
+    context.font = "9px ui-monospace, monospace";
+    context.fillText(
+      `${formatShape(layer.shape)}  mean ${layer.stats.mean.toFixed(3)}`,
+      x + 8,
+      y + 27,
+    );
+    advancedLayerHitTargets.push({
+      index,
+      x,
+      y,
+      width: listWidth,
+      height: rowHeight - 5,
+    });
+  });
+
+  const detailX = padding + listWidth + 20;
+  const detailWidth = Math.max(80, width - detailX - padding);
+  context.fillStyle = "#f1f5f9";
+  context.font = "bold 13px system-ui";
+  context.fillText(selectedLayer.name, detailX, 26);
+  context.fillStyle = "#a7b4c2";
+  context.font = "10px ui-monospace, monospace";
+  context.fillText(
+    `mean ${selectedLayer.stats.mean.toFixed(4)}  ` +
+      `std ${selectedLayer.stats.standardDeviation.toFixed(4)}`,
+    detailX,
+    45,
+  );
+  context.fillText(
+    `min ${selectedLayer.stats.min.toFixed(4)}  ` +
+      `max ${selectedLayer.stats.max.toFixed(4)}  ` +
+      `zero ${(selectedLayer.stats.zeroRatio * 100).toFixed(1)}%`,
+    detailX,
+    61,
+  );
+
+  if (selectedLayer.values.length <= 48) {
+    drawActivationBars(
+      context,
+      selectedLayer.values,
+      detailX,
+      82,
+      detailWidth,
+      Math.max(80, height - 118),
+    );
+  } else {
+    drawActivationHistogram(
+      context,
+      selectedLayer.values,
+      detailX,
+      82,
+      detailWidth,
+      Math.max(80, height - 126),
+    );
+  }
+  context.fillStyle = "#a7b4c2";
+  context.font = "10px system-ui";
+  const isGanGenerator =
+    snapshot.family === "gan" && snapshot.branch === "generator";
+  const targetText = Number.isFinite(snapshot.target)
+    ? ` · target ${snapshot.target.toFixed(0)}`
+    : "";
+  const generatorOutput = snapshot.layers.at(-1)?.values ?? [];
+  const predictionText = isGanGenerator
+    ? `generated (${(generatorOutput[0] ?? 0).toFixed(3)}, ` +
+      `${(generatorOutput[1] ?? 0).toFixed(3)})`
+    : Number.isFinite(snapshot.prediction)
+      ? `prediction ${(snapshot.prediction * 100).toFixed(1)}%`
+      : "prediction -";
+  context.fillText(
+    `${predictionText}${targetText}`,
+    detailX,
+    height - 10,
+  );
+}
+
+function advancedActivationSnapshot() {
+  if (!advancedTrainingSession || advancedCompileInfo?.error) return null;
+  const family = elements.modelFamily.value;
+  const count = Math.max(1, advancedTrainingSession.probeCount?.() ?? 1);
+  advancedProbeIndex = Math.max(0, Math.min(count - 1, advancedProbeIndex));
+  const currentEpoch = advancedTrainingSession.metrics?.().epoch ?? 0;
+  const reusable = lastAdvancedActivationSnapshot
+    && lastAdvancedActivationSnapshot.epoch === currentEpoch
+    && lastAdvancedActivationSnapshot.sampleIndex === advancedProbeIndex
+    && (
+      family !== "gan"
+      || lastAdvancedActivationSnapshot.branch === activeGanBranch
+    );
+  if (advancedTrainingPending && reusable) {
+    return lastAdvancedActivationSnapshot;
+  }
+  lastAdvancedActivationSnapshot = family === "gan"
+    ? advancedTrainingSession.activationSnapshot(activeGanBranch, advancedProbeIndex)
+    : advancedTrainingSession.activationSnapshot(advancedProbeIndex);
+  return lastAdvancedActivationSnapshot;
+}
+
+function syncAdvancedProbeControls(snapshot) {
+  const family = elements.modelFamily.value;
+  elements.advancedProbeControls.hidden = !snapshot;
+  if (!snapshot) return;
+  elements.advancedProbeLabel.textContent = family === "gan"
+    ? "고정 Noise 샘플"
+    : "Validation 샘플";
+  elements.advancedProbeIndex.max = String(Math.max(0, snapshot.sampleCount - 1));
+  elements.advancedProbeIndex.value = String(snapshot.sampleIndex);
+  elements.advancedProbeIndexValue.textContent =
+    `${snapshot.sampleIndex + 1} / ${snapshot.sampleCount}`;
+
+  const optionsKey = `${family}:${snapshot.branch ?? ""}:` +
+    snapshot.layers.map((layer) =>
+      `${layer.name}:${layer.shape.join("x")}`,
+    ).join("|");
+  if (advancedLayerOptionsKey !== optionsKey) {
+    elements.advancedLayerSelect.replaceChildren();
+    snapshot.layers.forEach((layer, index) => {
+      const option = document.createElement("option");
+      option.value = String(index);
+      option.textContent =
+        `${index + 1}. ${layer.name} ${formatShape(layer.shape)}`;
+      elements.advancedLayerSelect.append(option);
+    });
+    advancedLayerOptionsKey = optionsKey;
+  }
+  advancedLayerIndex = Math.max(
+    0,
+    Math.min(snapshot.layers.length - 1, advancedLayerIndex),
+  );
+  elements.advancedLayerSelect.value = String(advancedLayerIndex);
+}
+
 function drawGanDistribution() {
   const { context, width, height } = resizeCanvas(elements.decisionCanvas);
   context.clearRect(0, 0, width, height);
@@ -1809,45 +2307,88 @@ function drawAdvancedVisuals() {
   elements.datasetBadge.textContent = usesActiveUserDataset()
     ? activeUserDataset.name
     : MODEL_FAMILIES[family].label;
-  elements.primaryVisualTitle.textContent = family === "gan"
-    ? "실시간 생성 분포"
-    : "Tensor shape flow";
-  elements.primaryVisualDescription.textContent = family === "gan"
-    ? "초록색은 목표 데이터, 빨간색은 Generator가 만든 샘플입니다."
-    : "각 레이어를 통과하며 tensor shape가 어떻게 바뀌는지 검증합니다.";
-  elements.networkVisualTitle.textContent = "TensorFlow.js 모델";
-  elements.networkVisualDescription.textContent = "실제로 생성된 모델과 파라미터 정보";
   elements.lossVisualTitle.textContent = "실시간 학습 곡선";
   elements.lossVisualDescription.textContent = family === "gan"
     ? "Generator / Discriminator loss"
     : "Train / validation loss";
-  elements.probeValue.textContent = elements.modelFamily.value === "gan"
-    ? activeGanBranch
-    : formatShape(advancedInputShape());
   const trainingMetrics = advancedTrainingSession?.metrics?.();
   elements.epochBadge.textContent = advancedCompileInfo?.error
     ? "Invalid"
     : `${family === "gan" ? "Step" : "Epoch"} ${trainingMetrics?.epoch ?? 0}`;
 
-  if (family === "gan") drawGanDistribution();
-  else drawShapePipeline();
-  const branchLines = family === "gan"
-    ? [
-        `Generator: ${compiledAdvancedModels?.generator?.countParams?.() ?? 0} parameters`,
-        `Discriminator: ${compiledAdvancedModels?.discriminator?.countParams?.() ?? 0} parameters`,
-        `Editing branch: ${activeGanBranch}`,
-      ]
-    : [
+  const snapshot = advancedActivationSnapshot();
+  syncAdvancedProbeControls(snapshot);
+  const selectedLayer = snapshot?.layers[
+    Math.max(0, Math.min(snapshot.layers.length - 1, advancedLayerIndex))
+  ];
+
+  if (!snapshot || !selectedLayer) {
+    elements.primaryVisualTitle.textContent = family === "gan"
+      ? "실시간 생성 분포"
+      : "Tensor shape flow";
+    elements.primaryVisualDescription.textContent = advancedCompileInfo?.error
+      ? "레이어 연결 오류를 수정하면 실제 활성값을 표시합니다."
+      : "학습 세션을 준비하고 있습니다.";
+    elements.networkVisualTitle.textContent = "TensorFlow.js 모델";
+    elements.networkVisualDescription.textContent =
+      "모델이 준비되면 각 레이어의 실제 출력값을 표시합니다.";
+    elements.probeValue.textContent = "-";
+    if (family === "gan") drawGanDistribution();
+    else drawShapePipeline();
+    drawTextPanel(
+      elements.networkCanvas,
+      advancedCompileInfo?.error ? "Compile failed" : "Preparing model",
+      [
         `${MODEL_FAMILIES[family].label}`,
         `${advancedCompileInfo?.parameterCount ?? 0} trainable parameters`,
-        advancedCompileInfo?.output ?? "No compiled output",
-      ];
-  drawTextPanel(
-    elements.networkCanvas,
-    advancedCompileInfo?.error ? "Compile failed" : "Model compiled",
-    branchLines,
-    advancedCompileInfo?.error ? "#ff6b6b" : "#57df8b",
-  );
+        advancedCompileInfo?.error ??
+          advancedCompileInfo?.output ??
+          "No compiled output",
+      ],
+      advancedCompileInfo?.error ? "#ff6b6b" : "#57df8b",
+    );
+  } else {
+    elements.networkVisualTitle.textContent = "레이어 활성화 추적";
+    elements.networkVisualDescription.textContent =
+      "레이어 카드를 클릭하면 실제 forward 출력과 분포를 확인할 수 있습니다.";
+    if (family === "cnn") {
+      elements.primaryVisualTitle.textContent = "CNN Feature Map";
+      elements.primaryVisualDescription.textContent =
+        `${selectedLayer.name} 레이어가 입력 이미지에서 감지한 실제 채널 활성값입니다.`;
+      drawCnnFeatureMaps(snapshot, selectedLayer);
+      elements.probeValue.textContent =
+        `sample ${snapshot.sampleIndex + 1}/${snapshot.sampleCount} · ` +
+        `target ${snapshot.target.toFixed(0)} · ` +
+        `prediction ${(snapshot.prediction * 100).toFixed(1)}%`;
+    } else if (family === "rnn") {
+      elements.primaryVisualTitle.textContent = "RNN Hidden State";
+      elements.primaryVisualDescription.textContent =
+        `${selectedLayer.name} 레이어의 time-step별 실제 hidden state입니다.`;
+      drawRnnHiddenState(snapshot, selectedLayer);
+      elements.probeValue.textContent =
+        `sample ${snapshot.sampleIndex + 1}/${snapshot.sampleCount} · ` +
+        `target ${snapshot.target.toFixed(0)} · ` +
+        `prediction ${(snapshot.prediction * 100).toFixed(1)}%`;
+    } else {
+      elements.primaryVisualTitle.textContent = "실시간 생성 분포";
+      elements.primaryVisualDescription.textContent =
+        "초록색은 목표 데이터, 빨간색은 Generator가 만든 샘플입니다.";
+      drawGanDistribution();
+      if (snapshot.branch === "generator") {
+        const output = snapshot.layers.at(-1)?.values ?? [];
+        elements.probeValue.textContent =
+          `generator · noise ${snapshot.sampleIndex + 1}/${snapshot.sampleCount} · ` +
+          `output (${(output[0] ?? 0).toFixed(3)}, ${(output[1] ?? 0).toFixed(3)})`;
+      } else {
+        elements.probeValue.textContent =
+          `discriminator · generated sample ${snapshot.sampleIndex + 1}/` +
+          `${snapshot.sampleCount} · fake probability ` +
+          `${(snapshot.prediction * 100).toFixed(1)}%`;
+      }
+    }
+    drawAdvancedActivationInspector(snapshot, selectedLayer);
+  }
+
   drawLossChart(advancedTrainingSession?.history ?? []);
   elements.trainLossLabel.textContent = family === "gan" ? "Generator loss" : "Train loss";
   elements.validationLossLabel.textContent =
@@ -2451,6 +2992,11 @@ function setupControls() {
   elements.modelFamily.addEventListener("change", () => {
     running = false;
     activeGanBranch = "generator";
+    advancedProbeIndex = 0;
+    advancedLayerIndex = 0;
+    advancedLayerOptionsKey = "";
+    advancedLayerHitTargets = [];
+    lastAdvancedActivationSnapshot = null;
     elements.learningRate.value = String(
       familyLearningRates[elements.modelFamily.value],
     );
@@ -2462,8 +3008,26 @@ function setupControls() {
   elements.branchTabs.addEventListener("click", (event) => {
     const button = event.target.closest("[data-branch]");
     if (!button) return;
+    if (activeGanBranch === button.dataset.branch) return;
     activeGanBranch = button.dataset.branch;
-    rebuildAdvancedStudio();
+    advancedLayerIndex = 0;
+    advancedLayerOptionsKey = "";
+    advancedLayerHitTargets = [];
+    lastAdvancedActivationSnapshot = null;
+    renderArchitecture();
+    setAdvancedEngineState();
+    drawAdvancedVisuals();
+  });
+
+  elements.advancedProbeIndex.addEventListener("input", () => {
+    advancedProbeIndex = Number(elements.advancedProbeIndex.value);
+    lastAdvancedActivationSnapshot = null;
+    drawAdvancedVisuals();
+  });
+
+  elements.advancedLayerSelect.addEventListener("change", () => {
+    advancedLayerIndex = Number(elements.advancedLayerSelect.value);
+    drawAdvancedVisuals();
   });
 
   elements.toggleTraining.addEventListener("click", () => {
@@ -2559,6 +3123,16 @@ function setupControls() {
     if (isAdvancedFamily()) {
       hoveredWeightKey = null;
       elements.weightTooltip.hidden = true;
+      const rect = elements.networkCanvas.getBoundingClientRect();
+      const pointX = event.clientX - rect.left;
+      const pointY = event.clientY - rect.top;
+      const target = advancedLayerHitTargets.find((hitTarget) =>
+        pointX >= hitTarget.x &&
+        pointX <= hitTarget.x + hitTarget.width &&
+        pointY >= hitTarget.y &&
+        pointY <= hitTarget.y + hitTarget.height,
+      );
+      elements.networkCanvas.style.cursor = target ? "pointer" : "default";
       return;
     }
     const rect = elements.networkCanvas.getBoundingClientRect();
@@ -2589,10 +3163,28 @@ function setupControls() {
     drawNetwork();
   });
 
+  elements.networkCanvas.addEventListener("click", (event) => {
+    if (!isAdvancedFamily()) return;
+    const rect = elements.networkCanvas.getBoundingClientRect();
+    const pointX = event.clientX - rect.left;
+    const pointY = event.clientY - rect.top;
+    const target = advancedLayerHitTargets.find((hitTarget) =>
+      pointX >= hitTarget.x &&
+      pointX <= hitTarget.x + hitTarget.width &&
+      pointY >= hitTarget.y &&
+      pointY <= hitTarget.y + hitTarget.height,
+    );
+    if (!target) return;
+    advancedLayerIndex = target.index;
+    elements.advancedLayerSelect.value = String(target.index);
+    drawAdvancedVisuals();
+  });
+
   elements.networkCanvas.addEventListener("mouseleave", () => {
     hoveredWeightKey = null;
     weightPointer = null;
     elements.weightTooltip.hidden = true;
+    elements.networkCanvas.style.cursor = "";
     if (!isAdvancedFamily()) drawNetwork();
   });
 

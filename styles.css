@@ -1369,6 +1369,55 @@ select[multiple] option {
   min-width: 0;
 }
 
+.network-visual-card .card-heading {
+  align-items: flex-start;
+  flex-wrap: wrap;
+}
+
+#probeValue {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.advanced-probe-controls {
+  grid-template-columns: minmax(180px, 1fr) minmax(180px, 0.8fr);
+  gap: 10px;
+  align-items: end;
+  margin: 0 0 10px;
+  padding: 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #11171f;
+}
+
+.advanced-probe-controls:not([hidden]) {
+  display: grid;
+}
+
+.advanced-probe-controls label {
+  font-size: 11px;
+}
+
+.advanced-probe-range {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.advanced-probe-range output {
+  min-width: 58px;
+  color: var(--cyan);
+  font-size: 11px;
+  text-align: right;
+}
+
+.advanced-probe-controls select {
+  min-height: 32px;
+  padding: 4px 7px;
+  font-size: 11px;
+}
+
 .badge {
   flex: 0 0 auto;
   padding: 5px 7px;
@@ -1576,6 +1625,23 @@ canvas {
 
   .run-controls {
     justify-content: flex-start;
+  }
+
+  .advanced-probe-controls {
+    grid-template-columns: 1fr;
+  }
+
+  .visual-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .network-visual-card .card-heading {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  #probeValue {
+    justify-self: start;
   }
 
   .app-shell {

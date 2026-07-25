@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Neural Blocks Lab</title>
-  <link rel="stylesheet" href="./styles.css?v=20260725-1">
+  <link rel="stylesheet" href="./styles.css?v=20260725-4">
 </head>
 <body>
   <header class="topbar">
@@ -647,6 +647,19 @@
           </div>
           <span class="badge" id="datasetBadge">XOR</span>
         </div>
+        <div class="advanced-probe-controls" id="advancedProbeControls" hidden>
+          <label>
+            <span id="advancedProbeLabel">검사 샘플</span>
+            <div class="advanced-probe-range">
+              <input id="advancedProbeIndex" type="range" min="0" max="0" value="0">
+              <output id="advancedProbeIndexValue">1 / 1</output>
+            </div>
+          </label>
+          <label>
+            검사 레이어
+            <select id="advancedLayerSelect"></select>
+          </label>
+        </div>
         <canvas id="decisionCanvas"></canvas>
       </div>
 
@@ -988,6 +1001,6 @@
     </article>
   </template>
 
-  <script type="module" src="./app.js?v=20260725-1"></script>
+  <script type="module" src="./app.js?v=20260725-4"></script>
 </body>
 </html>
