@@ -7,6 +7,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import pyotp
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 
@@ -65,14 +66,80 @@ class AsgiAppTest(unittest.TestCase):
         self.assertEqual(health.status_code, 200)
         self.assertEqual(health.json()["server"], "fastapi")
         self.assertEqual(health.json()["queue"]["mode"], "inline")
+        self.assertTrue(health.headers["x-request-id"])
+        supplied = self.client.get(
+            "/api/health",
+            headers={"X-Request-ID": "asgi-test-request-123"},
+        )
+        self.assertEqual(
+            supplied.headers["x-request-id"],
+            "asgi-test-request-123",
+        )
+        metrics = self.client.get("/metrics")
+        self.assertEqual(metrics.status_code, 200)
+        self.assertIn(
+            "neural_blocks_http_requests_total",
+            metrics.text,
+        )
         self.assertEqual(self.client.get("/").status_code, 200)
         self.assertEqual(self.client.get("/.env.example").status_code, 404)
         self.assertEqual(self.client.get("/backend.py").status_code, 404)
         self.assertEqual(self.client.get("/alembic.ini").status_code, 404)
+        self.assertEqual(self.client.get("/Caddyfile").status_code, 404)
+        self.assertEqual(
+            self.client.get("/Caddyfile.production.example").status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.get("/docker-compose.https.yml").status_code,
+            404,
+        )
+        self.assertEqual(self.client.get("/prometheus.yml").status_code, 404)
         self.assertEqual(
             self.client.get("/api/jobs").status_code,
             200,
         )
+
+    def test_admin_mfa_http_login_challenge(self):
+        registration = self.register_admin()
+        csrf = registration["csrfToken"]
+        setup = self.client.post(
+            "/api/auth/mfa/setup",
+            headers={"X-CSRF-Token": csrf},
+            json={},
+        )
+        self.assertEqual(setup.status_code, 200)
+        secret = setup.json()["secret"]
+        enabled = self.client.post(
+            "/api/auth/mfa/enable",
+            headers={"X-CSRF-Token": csrf},
+            json={"code": pyotp.TOTP(secret).now()},
+        )
+        self.assertEqual(enabled.status_code, 200)
+        self.assertEqual(len(enabled.json()["recoveryCodes"]), 10)
+        logout = self.client.post(
+            "/api/auth/logout",
+            headers={"X-CSRF-Token": csrf},
+            json={},
+        )
+        self.assertEqual(logout.status_code, 200)
+
+        login = self.client.post("/api/auth/login", json={
+            "email": "admin@asgi.test",
+            "password": "asgi-admin-password",
+        })
+        self.assertEqual(login.status_code, 200)
+        self.assertTrue(login.json()["mfaRequired"])
+        self.assertNotIn("csrfToken", login.json())
+        verified = self.client.post("/api/auth/mfa/verify", json={
+            "challengeToken": login.json()["challengeToken"],
+            "code": pyotp.TOTP(secret).now(),
+        })
+        self.assertEqual(verified.status_code, 200)
+        self.assertTrue(verified.json()["user"]["mfaEnabled"])
+        me = self.client.get("/api/auth/me")
+        self.assertEqual(me.status_code, 200)
+        self.assertTrue(me.json()["user"]["mfaEnabled"])
 
     def test_lti_jobs_run_through_inline_worker(self):
         external_requests = []
@@ -109,6 +176,18 @@ class AsgiAppTest(unittest.TestCase):
                                     "http://purl.imsglobal.org/vocab/lis/v2/membership#Learner",
                                 ],
                             },
+                        ],
+                    })
+                    return
+                if self.path == "/jwks":
+                    self.send_payload(200, {
+                        "keys": [
+                            {
+                                "kty": "RSA",
+                                "kid": "asgi-lti-key",
+                                "n": "test-modulus",
+                                "e": "AQAB",
+                            }
                         ],
                     })
                     return
@@ -157,13 +236,26 @@ class AsgiAppTest(unittest.TestCase):
                 "clientId": "asgi-lti-client",
                 "authorizationEndpoint": "https://lms.asgi.test/authorize",
                 "tokenEndpoint": f"http://127.0.0.1:{port}/token",
-                "jwksUri": "https://lms.asgi.test/jwks",
+                "jwksUri": f"http://127.0.0.1:{port}/jwks",
                 "clientSecretEnv": "NBL_ASGI_LTI_SECRET",
                 "deploymentId": "asgi-deployment",
                 "defaultRole": "student",
             })
             provider = backend.get_identity_provider(
                 provider_id=provider_payload["id"],
+            )
+            provider_check = self.client.post(
+                f"/api/admin/identity-providers/{provider_payload['id']}/check",
+                headers={"X-CSRF-Token": registration["csrfToken"]},
+                json={},
+            )
+            self.assertEqual(provider_check.status_code, 202)
+            self.assertEqual(
+                provider_check.json()["job"]["status"],
+                "succeeded",
+            )
+            self.assertTrue(
+                provider_check.json()["job"]["result"]["ready"],
             )
             claims = {
                 "https://purl.imsglobal.org/spec/lti/claim/context": {
@@ -242,7 +334,15 @@ class AsgiAppTest(unittest.TestCase):
             self.assertEqual(passback.json()["job"]["status"], "succeeded")
             self.assertEqual(passback.json()["job"]["result"]["score"], 93)
             jobs = self.client.get("/api/jobs").json()["jobs"]
-            self.assertEqual(len(jobs), 2)
+            self.assertEqual(len(jobs), 3)
+            self.assertEqual(
+                {job["jobType"] for job in jobs},
+                {
+                    "lti.provider_check",
+                    "lti.roster_sync",
+                    "lti.grade_passback",
+                },
+            )
             self.assertTrue(any(
                 item[0:2] == ("POST", "/lineitems/1/scores")
                 for item in external_requests

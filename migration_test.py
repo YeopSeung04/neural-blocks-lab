@@ -50,8 +50,17 @@ class MigrationTest(unittest.TestCase):
                     WHERE type = 'table' AND name = 'background_jobs'
                     """
                 ).fetchone()
-            self.assertEqual(revision, ("20260724_01",))
+            self.assertEqual(revision, ("20260725_02",))
             self.assertEqual(jobs_table, ("background_jobs",))
+            with sqlite3.connect(database_path) as connection:
+                mfa_table = connection.execute(
+                    """
+                    SELECT name
+                    FROM sqlite_master
+                    WHERE type = 'table' AND name = 'mfa_challenges'
+                    """
+                ).fetchone()
+            self.assertEqual(mfa_table, ("mfa_challenges",))
 
 
 if __name__ == "__main__":

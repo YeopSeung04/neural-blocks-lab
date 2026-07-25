@@ -1,0 +1,35 @@
+groups:
+  - name: neural-blocks-api
+    rules:
+      - alert: NeuralBlocksHighErrorRate
+        expr: |
+          sum(rate(neural_blocks_http_requests_total{status=~"5.."}[5m]))
+          /
+          clamp_min(sum(rate(neural_blocks_http_requests_total[5m])), 0.001)
+          > 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Neural Blocks API 5xx rate is above 5%
+
+      - alert: NeuralBlocksHighP95Latency
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum(rate(neural_blocks_http_request_duration_seconds_bucket[5m]))
+            by (le)
+          ) > 2
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Neural Blocks API p95 latency is above 2 seconds
+
+      - alert: NeuralBlocksBackgroundJobFailure
+        expr: neural_blocks_background_jobs{status="failed"} > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: Neural Blocks has failed background jobs

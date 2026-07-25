@@ -5,6 +5,7 @@ import os
 import re
 import threading
 import time
+import uuid
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -13,6 +14,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 
 from backend import ApiError, NeuralBlocksBackend
+from config_secrets import config_value, local_fernet_key
 from federation import (
     FederationError,
     exchange_oidc_code,
@@ -23,21 +25,33 @@ from federation import (
 )
 from job_queue import JobManager, QueuedMailer
 from job_tasks import JobTaskRunner
+from observability import (
+    HTTP_IN_PROGRESS,
+    configure_app_info,
+    json_log,
+    observe_request,
+    prometheus_payload,
+)
 from system_metrics import collect_metrics
 
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_DATABASE_TARGET = os.environ.get(
-    "NBL_DATABASE_URL",
-    os.environ.get("NBL_DATABASE_PATH", ROOT / ".data" / "neural_blocks.db"),
+    "NBL_DATABASE_PATH",
+    ROOT / ".data" / "neural_blocks.db",
 )
-DEFAULT_BASE_URL = os.environ.get(
+DEFAULT_DATABASE_TARGET = config_value(
+    "NBL_DATABASE_URL",
+    DEFAULT_DATABASE_TARGET,
+)
+DEFAULT_BASE_URL = config_value(
     "NBL_BASE_URL",
     "http://127.0.0.1:8770",
 ).rstrip("/")
 MAX_JSON_BYTES = 2 * 1024 * 1024
 AUTH_WINDOW_SECONDS = 15 * 60
 AUTH_MAX_ATTEMPTS = 12
+REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
 SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "same-origin",
@@ -71,7 +85,13 @@ def protected_static_path(path):
         "requirements.txt",
         "readme.md",
         "alembic.ini",
+        "prometheus.yml",
+        "neural-blocks-alerts.yml",
     }:
+        return True
+    if filename.startswith("caddyfile"):
+        return True
+    if filename.startswith("docker-compose.") and filename.endswith(".yml"):
         return True
     return (
         filename.endswith((
@@ -146,11 +166,16 @@ def create_app(
     job_mode=None,
     redis_url=None,
     payload_key=None,
+    mfa_key=None,
 ):
     root = Path(root or ROOT).resolve()
     database_target = database_target or DEFAULT_DATABASE_TARGET
     base_url = (base_url or DEFAULT_BASE_URL).rstrip("/")
     expose_dev_tokens = os.environ.get("NBL_EXPOSE_DEV_TOKENS", "1") == "1"
+    mfa_key = mfa_key or local_fernet_key(
+        "NBL_MFA_KEY",
+        root / ".data" / "mfa-fernet.key",
+    )
     runner = JobTaskRunner(
         database_target,
         base_url=base_url,
@@ -168,11 +193,13 @@ def create_app(
         mailer=QueuedMailer(jobs),
         base_url=base_url,
         expose_dev_tokens=expose_dev_tokens,
+        mfa_key=mfa_key,
     )
     limiter = AuthRateLimiter(jobs.redis)
+    metrics_token = config_value("NBL_METRICS_TOKEN")
     app = FastAPI(
         title="Neural Blocks Lab API",
-        version="1.0.0",
+        version="1.1.0",
         docs_url="/api/docs" if os.environ.get("NBL_API_DOCS") == "1" else None,
         redoc_url=None,
         openapi_url=(
@@ -185,15 +212,54 @@ def create_app(
     app.state.jobs = jobs
     app.state.root = root
     app.state.base_url = base_url
+    configure_app_info(
+        backend.database.description,
+        jobs.mode,
+        app.version,
+    )
 
     @app.middleware("http")
-    async def security_headers(request, call_next):
-        response = await call_next(request)
-        for key, value in SECURITY_HEADERS.items():
-            response.headers[key] = value
-        if request.url.path.startswith("/api/"):
-            response.headers["Cache-Control"] = "no-store"
-        return response
+    async def request_pipeline(request, call_next):
+        supplied_id = request.headers.get("x-request-id", "")
+        request_id = (
+            supplied_id
+            if REQUEST_ID_PATTERN.fullmatch(supplied_id)
+            else uuid.uuid4().hex
+        )
+        request.state.request_id = request_id
+        started = time.perf_counter()
+        status_code = 500
+        HTTP_IN_PROGRESS.inc()
+        try:
+            response = await call_next(request)
+            status_code = response.status_code
+            response.headers["X-Request-ID"] = request_id
+            for key, value in SECURITY_HEADERS.items():
+                response.headers[key] = value
+            if request.url.path.startswith("/api/") or request.url.path == "/metrics":
+                response.headers["Cache-Control"] = "no-store"
+            return response
+        finally:
+            duration = time.perf_counter() - started
+            HTTP_IN_PROGRESS.dec()
+            route = request.scope.get("route")
+            route_path = getattr(route, "path", None) or "__unmatched__"
+            observe_request(
+                request.method,
+                route_path,
+                status_code,
+                duration,
+            )
+            json_log(
+                "http.request",
+                request_id=request_id,
+                method=request.method,
+                path=request.url.path,
+                route=route_path,
+                status=status_code,
+                duration_ms=round(duration * 1000, 2),
+                client_ip=request.client.host if request.client else None,
+            )
 
     @app.exception_handler(ApiError)
     async def api_error_handler(_, error):
@@ -210,8 +276,14 @@ def create_app(
         )
 
     @app.exception_handler(Exception)
-    async def unhandled_error_handler(_, error):
-        print(f"Unhandled ASGI error: {error}", flush=True)
+    async def unhandled_error_handler(request, error):
+        json_log(
+            "http.unhandled_error",
+            level="error",
+            request_id=getattr(request.state, "request_id", None),
+            error_type=type(error).__name__,
+            error=str(error)[:500],
+        )
         return JSONResponse(
             status_code=500,
             content={
@@ -322,6 +394,23 @@ def create_app(
     @app.get("/api/system-metrics")
     async def system_metrics():
         return await run_in_threadpool(collect_metrics)
+
+    @app.get("/metrics", include_in_schema=False)
+    async def metrics(request: Request):
+        if metrics_token:
+            authorization = request.headers.get("authorization", "")
+            expected = f"Bearer {metrics_token}"
+            if not hmac.compare_digest(authorization, expected):
+                return Response(
+                    status_code=401,
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+        counts = await run_in_threadpool(jobs.status_counts)
+        payload, content_type = prometheus_payload(counts)
+        return Response(
+            content=payload,
+            headers={"Content-Type": content_type},
+        )
 
     @app.get("/api/auth/providers")
     async def public_providers(tenant: str = ""):
@@ -500,6 +589,24 @@ def create_app(
     async def login(request: Request):
         return await public_auth_action(request, backend.login)
 
+    @app.post("/api/auth/mfa/verify")
+    async def verify_mfa_login(request: Request):
+        payload = await json_body(request)
+        if not limiter.allow(
+            request.client.host if request.client else "",
+            "",
+        ):
+            raise ApiError(429, "Too many authentication attempts", "rate_limited")
+        result = await call_backend(
+            backend.complete_mfa_login,
+            payload,
+            request_context(request),
+        )
+        token = result.pop("sessionToken")
+        response = JSONResponse(content=result)
+        set_session_cookie(response, token)
+        return response
+
     @app.post("/api/auth/invitations/accept")
     async def accept_invitation(request: Request):
         return await public_auth_action(
@@ -559,6 +666,41 @@ def create_app(
     @app.get("/api/auth/me")
     async def me(request: Request):
         return public_auth(await require_auth(request))
+
+    @app.post("/api/auth/mfa/setup")
+    async def setup_mfa(request: Request):
+        await json_body(request)
+        auth = await require_auth(request)
+        require_csrf(request, auth)
+        return await call_backend(
+            backend.setup_mfa,
+            auth,
+            request_context(request),
+        )
+
+    @app.post("/api/auth/mfa/enable")
+    async def enable_mfa(request: Request):
+        payload = await json_body(request)
+        auth = await require_auth(request)
+        require_csrf(request, auth)
+        return await call_backend(
+            backend.enable_mfa,
+            auth,
+            payload,
+            request_context(request),
+        )
+
+    @app.post("/api/auth/mfa/disable")
+    async def disable_mfa(request: Request):
+        payload = await json_body(request)
+        auth = await require_auth(request)
+        require_csrf(request, auth)
+        return await call_backend(
+            backend.disable_mfa,
+            auth,
+            payload,
+            request_context(request),
+        )
 
     @app.post("/api/auth/logout")
     async def logout(request: Request):
@@ -645,6 +787,34 @@ def create_app(
                 payload,
             )
         }
+
+    @app.post(
+        "/api/admin/identity-providers/{provider_id}/check",
+        status_code=202,
+    )
+    async def check_identity_provider(provider_id: str, request: Request):
+        await json_body(request)
+        auth = await require_auth(request)
+        require_csrf(request, auth)
+        await call_backend(
+            backend.get_identity_provider_for_auth,
+            auth,
+            provider_id,
+        )
+        job = await run_in_threadpool(
+            lambda: jobs.enqueue(
+                "lti.provider_check",
+                {
+                    "providerId": provider_id,
+                    "userId": auth["user"]["id"],
+                },
+                tenant_id=auth["user"]["tenantId"],
+                user_id=auth["user"]["id"],
+                dedupe_key=f"lti-provider-check:{provider_id}",
+                max_attempts=2,
+            )
+        )
+        return {"job": job}
 
     @app.get("/api/courses")
     async def list_courses(request: Request):

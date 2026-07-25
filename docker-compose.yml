@@ -47,6 +47,9 @@ services:
       NBL_JOB_MODE: redis
       # Local Compose only. Replace this key in every deployed environment.
       NBL_JOB_PAYLOAD_KEY: PikWPHj5ZR-EpgcLSK-Ib1mW2JsNSRUypCd7Kj7mBdw=
+      # Local Compose only. This must remain stable after MFA is enabled.
+      NBL_MFA_KEY: vdXfiBjzF_BbCTWf5Fv8Dy0Lfz-qo2fDo7rIBCxg9zA=
+      NBL_METRICS_TOKEN: local-prometheus-only
       NBL_SECURE_COOKIES: "0"
       NBL_EXPOSE_DEV_TOKENS: "1"
     ports:

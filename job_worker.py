@@ -3,16 +3,21 @@ import os
 import signal
 from pathlib import Path
 
+from config_secrets import config_value
 from job_queue import JobManager
 from job_tasks import JobTaskRunner
+from observability import json_log
 
 
 ROOT = Path(__file__).resolve().parent
-DATABASE_TARGET = os.environ.get(
+DATABASE_TARGET = config_value(
     "NBL_DATABASE_URL",
     os.environ.get("NBL_DATABASE_PATH", ROOT / ".data" / "neural_blocks.db"),
 )
-BASE_URL = os.environ.get("NBL_BASE_URL", "http://127.0.0.1:8770").rstrip("/")
+BASE_URL = config_value(
+    "NBL_BASE_URL",
+    "http://127.0.0.1:8770",
+).rstrip("/")
 
 
 def main():
@@ -27,7 +32,11 @@ def main():
         executor=runner,
     )
     recovered = jobs.recover_interrupted()
-    print(f"Neural Blocks worker ready; recovered={recovered}", flush=True)
+    json_log(
+        "worker.ready",
+        recovered=recovered,
+        queue=jobs.queue_name,
+    )
     running = True
 
     def stop_worker(*_):
@@ -39,9 +48,12 @@ def main():
     while running:
         job = jobs.work_once(timeout=2)
         if job:
-            print(
-                f"job={job['id']} type={job['jobType']} status={job['status']}",
-                flush=True,
+            json_log(
+                "worker.job_completed",
+                job_id=job["id"],
+                job_type=job["jobType"],
+                status=job["status"],
+                attempt=job["attempt"],
             )
 
 

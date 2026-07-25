@@ -7,6 +7,9 @@ import unittest
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
+import pyotp
+from cryptography.fernet import Fernet
+
 from backend import NeuralBlocksBackend
 from mailer import MemoryMailer
 from server import AUTH_ATTEMPTS, AUTH_ATTEMPTS_LOCK, NeuralBlocksHandler, ThreadingHTTPServer
@@ -20,6 +23,7 @@ class ServerApiTest(unittest.TestCase):
         self.backend = NeuralBlocksBackend(
             database_path,
             mailer=MemoryMailer(),
+            mfa_key=Fernet.generate_key().decode("ascii"),
         )
         NeuralBlocksHandler.backend = self.backend
         with AUTH_ATTEMPTS_LOCK:
@@ -225,8 +229,83 @@ class ServerApiTest(unittest.TestCase):
         self.assertEqual(self.raw_request("GET", "/.data/neural_blocks.db"), 404)
         self.assertEqual(self.raw_request("GET", "/.env.example"), 404)
         self.assertEqual(self.raw_request("GET", "/docker-compose.yml"), 404)
+        self.assertEqual(self.raw_request("GET", "/docker-compose.https.yml"), 404)
+        self.assertEqual(self.raw_request("GET", "/Caddyfile"), 404)
+        self.assertEqual(
+            self.raw_request("GET", "/Caddyfile.production.example"),
+            404,
+        )
+        self.assertEqual(self.raw_request("GET", "/prometheus.yml"), 404)
         self.assertEqual(self.raw_request("GET", "/package.json"), 404)
         self.assertEqual(self.raw_request("GET", "/catalog-test.mjs"), 404)
+
+    def test_legacy_server_requires_mfa_before_session_cookie(self):
+        status, registration, headers = self.request(
+            "POST",
+            "/api/auth/register",
+            {
+                "createInstitution": True,
+                "institutionName": "Legacy MFA University",
+                "institutionSlug": "legacy-mfa-university",
+                "displayName": "Legacy Admin",
+                "email": "legacy-mfa@api.test",
+                "password": "LegacyMfaPassword2026",
+            },
+        )
+        self.assertEqual(status, 201)
+        cookie = headers["Set-Cookie"].split(";", 1)[0]
+        self.request(
+            "POST",
+            "/api/auth/verify-email",
+            {"token": registration["devVerificationToken"]},
+        )
+        auth_headers = {
+            "Cookie": cookie,
+            "X-CSRF-Token": registration["csrfToken"],
+        }
+        status, setup, _ = self.request(
+            "POST",
+            "/api/auth/mfa/setup",
+            {},
+            auth_headers,
+        )
+        self.assertEqual(status, 200)
+        status, enabled, _ = self.request(
+            "POST",
+            "/api/auth/mfa/enable",
+            {"code": pyotp.TOTP(setup["secret"]).now()},
+            auth_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(enabled["mfaEnabled"])
+        self.request(
+            "POST",
+            "/api/auth/logout",
+            {},
+            auth_headers,
+        )
+        status, challenge, login_headers = self.request(
+            "POST",
+            "/api/auth/login",
+            {
+                "email": "legacy-mfa@api.test",
+                "password": "LegacyMfaPassword2026",
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(challenge["mfaRequired"])
+        self.assertNotIn("Set-Cookie", login_headers)
+        status, authenticated, verified_headers = self.request(
+            "POST",
+            "/api/auth/mfa/verify",
+            {
+                "challengeToken": challenge["challengeToken"],
+                "code": pyotp.TOTP(setup["secret"]).now(),
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(authenticated["user"]["mfaEnabled"])
+        self.assertIn("Set-Cookie", verified_headers)
 
     def test_lti_nrps_and_ags_http_workflow(self):
         external_requests = []

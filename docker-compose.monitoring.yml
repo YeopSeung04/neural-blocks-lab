@@ -1,0 +1,18 @@
+services:
+  prometheus:
+    image: prom/prometheus:v3.13.1
+    depends_on:
+      app:
+        condition: service_started
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./neural-blocks-alerts.yml:/etc/prometheus/neural-blocks-alerts.yml:ro
+      - neural-blocks-prometheus:/prometheus
+
+volumes:
+  neural-blocks-prometheus:

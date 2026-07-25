@@ -2,6 +2,8 @@
 import os
 import unittest
 
+import pyotp
+
 from backend import NeuralBlocksBackend
 from mailer import MemoryMailer
 
@@ -21,6 +23,7 @@ class PostgresBackendTest(unittest.TestCase):
         self.backend = NeuralBlocksBackend(
             POSTGRES_URL,
             mailer=MemoryMailer(),
+            mfa_key=os.environ.get("NBL_MFA_KEY"),
         )
 
     def test_postgres_registration_invitation_and_roster(self):
@@ -36,6 +39,21 @@ class PostgresBackendTest(unittest.TestCase):
             "token": registration["devVerificationToken"],
         })
         admin = self.backend.authenticate(registration["sessionToken"])
+        mfa_setup = self.backend.setup_mfa(admin)
+        enabled = self.backend.enable_mfa(admin, {
+            "code": pyotp.TOTP(mfa_setup["secret"]).now(),
+        })
+        self.assertTrue(enabled["mfaEnabled"])
+        login = self.backend.login({
+            "email": "postgres-admin@example.edu",
+            "password": "postgres-admin-password",
+        })
+        self.assertTrue(login["mfaRequired"])
+        verified = self.backend.complete_mfa_login({
+            "challengeToken": login["challengeToken"],
+            "code": pyotp.TOTP(mfa_setup["secret"]).now(),
+        })
+        self.assertIn("sessionToken", verified)
         course = self.backend.create_course(admin, {
             "name": "Database Systems",
             "code": "DB401",

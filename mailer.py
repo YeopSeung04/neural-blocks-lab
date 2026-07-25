@@ -1,18 +1,22 @@
 import json
-import os
 import smtplib
 from email.message import EmailMessage
 from pathlib import Path
 
+from config_secrets import config_value
+
 
 class Mailer:
     def __init__(self, outbox_path=None):
-        self.smtp_host = os.environ.get("NBL_SMTP_HOST")
-        self.smtp_port = int(os.environ.get("NBL_SMTP_PORT", "587"))
-        self.smtp_user = os.environ.get("NBL_SMTP_USER")
-        self.smtp_password = os.environ.get("NBL_SMTP_PASSWORD")
-        self.smtp_from = os.environ.get("NBL_SMTP_FROM", "no-reply@neural-blocks.local")
-        self.smtp_tls = os.environ.get("NBL_SMTP_TLS", "1") == "1"
+        self.smtp_host = config_value("NBL_SMTP_HOST")
+        self.smtp_port = int(config_value("NBL_SMTP_PORT", "587"))
+        self.smtp_user = config_value("NBL_SMTP_USER")
+        self.smtp_password = config_value("NBL_SMTP_PASSWORD")
+        self.smtp_from = config_value(
+            "NBL_SMTP_FROM",
+            "no-reply@neural-blocks.local",
+        )
+        self.smtp_tls = config_value("NBL_SMTP_TLS", "1") == "1"
         self.outbox_path = Path(outbox_path or ".data/mail-outbox.jsonl")
 
     @property

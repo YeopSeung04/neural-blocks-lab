@@ -41,6 +41,22 @@ docker compose logs -f app worker
 
 Compose는 PostgreSQL 16, Redis 7, 일회성 Alembic migration job, FastAPI 애플리케이션, 백그라운드 워커를 함께 실행합니다. 운영 환경에서는 `docker-compose.yml`의 개발용 비밀번호와 payload 암호화 키를 사용하지 말고 `.env.example`을 기준으로 Secret Manager나 배포 플랫폼의 비밀 환경변수를 연결해야 합니다.
 
+로컬 HTTPS와 Prometheus까지 함께 실행하려면 오버레이를 추가합니다.
+
+```bash
+docker compose \
+  -f docker-compose.yml \
+  -f docker-compose.https.yml \
+  -f docker-compose.monitoring.yml \
+  up -d --build
+```
+
+- HTTPS: `https://localhost:8443`
+- HTTP redirect 확인: `http://localhost:8081`
+- Prometheus: `http://127.0.0.1:9090`
+
+로컬 Caddy는 내부 CA 인증서를 사용하고 HSTS를 보내지 않습니다. 실제 도메인 배포에서는 `Caddyfile.production.example`을 기준으로 `NBL_DOMAIN`을 설정하면 Caddy가 공개 인증서를 관리하고 HSTS를 적용합니다.
+
 ## 현재 기능
 
 - Dense + ReLU, Tanh, Sigmoid 블록 추가
@@ -105,6 +121,15 @@ Compose는 PostgreSQL 16, Redis 7, 일회성 Alembic migration job, FastAPI 애�
 - 교수 화면의 백그라운드 작업 상태 확인과 완료 대기
 - 민감한 큐 payload 암호화 및 성공 후 본문 제거
 - Alembic 데이터베이스 revision 관리 기반
+- 관리자·교수 TOTP MFA와 1회용 복구 코드
+- MFA 로그인 챌린지 만료·재사용 차단과 감사 로그
+- 환경변수 또는 `*_FILE` 기반 Secret Manager/Docker secret 로딩
+- 모든 API 응답의 `X-Request-ID`와 JSON 구조화 access log
+- Prometheus 요청 수·지연시간·진행 중 요청·작업 상태 metric
+- API 오류율·p95 지연시간·백그라운드 작업 실패 경보 규칙
+- Caddy HTTPS reverse proxy 로컬 배포 오버레이
+- Moodle·Canvas·Blackboard LTI 공급자 유형 감지와 연결 점검 작업
+- LMS endpoint, 서비스 자격증명, JWKS 공개키, OIDC discovery 검사
 
 ## 사용자 데이터
 
@@ -166,6 +191,8 @@ dataset/
 - 현재 신경망 구조를 과제 시작 템플릿으로 포함
 - 학생 제출 결과와 자동 조건 검사 확인
 - 0-100점 점수와 교수 피드백 저장
+- 인증 앱 TOTP MFA 활성화·해제
+- 복구 코드 발급과 1회 사용
 
 ### 학생
 
@@ -182,6 +209,17 @@ dataset/
 비밀번호는 PBKDF2-HMAC-SHA256으로 해시하고 세션 원문은 데이터베이스에 저장하지 않습니다. 브라우저 세션은 JavaScript가 읽을 수 없는 HttpOnly 쿠키를 사용하며, 데이터 변경 API는 별도 CSRF 토큰을 확인합니다.
 
 신규 비밀번호 계정은 이메일 인증 전까지 강좌 데이터 변경이 차단됩니다. SMTP 환경변수가 없으면 `.data/mail-outbox.jsonl`에 메일이 기록됩니다. 로컬 개발에서는 응답과 UI에 검증 토큰이 표시되지만 운영에서는 반드시 `NBL_EXPOSE_DEV_TOKENS=0`으로 설정해야 합니다.
+
+### 관리자·교수 MFA
+
+`수업 운영 > 계정 보안`에서 인증 앱에 Secret을 등록하고 6자리 TOTP를 확인하면 MFA가 활성화됩니다.
+
+- MFA 활성화 후 비밀번호 로그인은 5분짜리 MFA 챌린지를 먼저 발급합니다.
+- TOTP 또는 아직 사용하지 않은 복구 코드가 확인돼야 HttpOnly 세션 쿠키가 생성됩니다.
+- 복구 코드는 활성화 시 한 번만 표시되고 각 코드도 한 번만 사용할 수 있습니다.
+- MFA Secret은 `NBL_MFA_KEY`로 Fernet 암호화해 DB에 저장합니다.
+- `NBL_MFA_KEY`를 잃거나 임의로 교체하면 기존 MFA Secret을 복호화할 수 없습니다.
+- OIDC/LTI 계정 MFA는 대학 Identity Provider에서 관리하며 로컬 TOTP 설정 대상에서 제외합니다.
 
 ### PostgreSQL
 
@@ -201,6 +239,21 @@ export NBL_EXPOSE_DEV_TOKENS=0
 ```
 
 기존 데이터베이스는 현재 애플리케이션 스키마를 먼저 보강한 뒤 Alembic revision을 적용합니다. 운영 배포에서는 애플리케이션 인스턴스를 교체하기 전에 백업을 생성하고 이 명령을 별도 migration job으로 한 번 실행해야 합니다.
+
+### Secret 파일
+
+민감한 설정은 직접 환경변수 대신 같은 이름의 `*_FILE` 변수로 파일 경로를 지정할 수 있습니다. 직접 값이 설정되어 있으면 그 값이 우선합니다.
+
+```bash
+export NBL_DATABASE_URL_FILE=/run/secrets/database_url
+export NBL_REDIS_URL_FILE=/run/secrets/redis_url
+export NBL_MFA_KEY_FILE=/run/secrets/mfa_key
+export NBL_JOB_PAYLOAD_KEY_FILE=/run/secrets/job_payload_key
+export NBL_SMTP_PASSWORD_FILE=/run/secrets/smtp_password
+export NBL_LTI_PRIVATE_KEY_FILE=/run/secrets/lti_private_key
+```
+
+Google Secret Manager, 네이버 클라우드 Secret Manager 또는 Docker secret에서 파일이나 환경변수로 주입하고, secret 원문이나 `secrets/` 디렉터리는 Git에 추가하지 않습니다.
 
 ### 비동기 작업
 
@@ -223,6 +276,24 @@ export NBL_JOB_PAYLOAD_KEY='Fernet-compatible-key'
 ```
 
 API는 이메일 발송, LMS 명단 동기화, LMS 성적 전송 요청을 DB에 `queued` 상태로 기록하고 Redis에 전달합니다. 워커는 작업을 `running`, `succeeded`, `failed`로 갱신하며 실패 작업을 설정된 최대 횟수까지 재시도합니다. Redis를 사용하지 않는 로컬 실행은 작업을 같은 프로세스에서 즉시 처리하는 `inline` 모드로 동작합니다.
+
+### 로그와 Prometheus
+
+API는 요청마다 `X-Request-ID`를 생성하거나 유효한 클라이언트 값을 유지하고, stdout에 JSON 한 줄 로그를 기록합니다. 로그에는 method, route, status, duration, client IP와 request ID가 포함되며 query string과 요청 본문은 기록하지 않습니다.
+
+`NBL_METRICS_TOKEN`이 설정되면 `/metrics`는 다음 Bearer 인증을 요구합니다.
+
+```bash
+curl \
+  -H "Authorization: Bearer ${NBL_METRICS_TOKEN}" \
+  http://127.0.0.1:8770/metrics
+```
+
+`docker-compose.monitoring.yml`은 Prometheus `3.13.1`을 실행하고 다음 경보 규칙을 로드합니다.
+
+- 10분 동안 API 5xx 비율 5% 초과
+- 10분 동안 API p95 응답시간 2초 초과
+- 실패한 백그라운드 작업이 15분 동안 존재
 
 ### 이메일
 
@@ -261,6 +332,9 @@ LTI launch는 서명된 ID Token, nonce, deployment ID, LTI version과 message t
 - 비활성 또는 명단에서 사라진 LMS 사용자는 해당 강좌 배정에서 제외됩니다.
 - 채점이 완료된 제출은 `LMS로 성적 전송` 작업을 큐에 넣고 AGS LineItem을 생성하거나 기존 LineItem을 재사용한 뒤 `/scores`로 전달합니다.
 - 서비스 토큰은 `client_secret_basic`과 `private_key_jwt`를 지원합니다. 운영 LMS에서는 플랫폼 등록 방식에 맞는 인증 방식을 선택해야 합니다.
+- 관리자 화면의 `연결 점검`은 Moodle·Canvas·Blackboard 유형을 감지하고 endpoint URL, 서비스 secret, JWKS 공개키, 선택적 OIDC discovery를 백그라운드 작업으로 검사합니다.
+- 점검 결과에는 LMS에 등록할 OIDC login initiation URL, launch redirect URI와 target link URI가 포함됩니다.
+- 이 점검은 공개 설정과 키 준비 상태를 확인합니다. 실제 launch·NRPS·AGS 상호운용은 해당 대학의 테스트 LMS에서 Client ID, Deployment ID와 서비스 자격증명을 발급받아 실행해야 합니다.
 
 Private Key JWT 예시:
 
@@ -278,7 +352,7 @@ export NBL_LTI_PRIVATE_KEY="$(cat /run/secrets/lti-private-key.pem)"
 
 ### 운영 전 추가 보강
 
-현재 백엔드는 파일럿과 제한된 대학 검증을 위한 ASGI/worker 기반입니다. 유료 대학 서비스 운영 전에는 HTTPS ingress, 관리형 PostgreSQL 백업·복구, Redis 고가용성, Secret Manager, SMTP 공급자, 중앙 로그·메트릭·알림, 관리자 MFA, 세션 강제 종료, 감사 로그 보존 정책, tenant 침투 테스트, LMS별 인증 상호운용 테스트, CI/CD와 부하 테스트가 필요합니다.
+현재 백엔드는 파일럿과 제한된 대학 검증을 위한 ASGI/worker 기반입니다. 유료 대학 서비스 운영 전에는 관리형 PostgreSQL 백업·복구, Redis 고가용성, 실제 도메인 인증서, 운영 SMTP, 관리자 MFA 의무화 정책, 세션 강제 종료, 감사 로그 보존·내보내기, tenant 침투 테스트, 실제 Moodle·Canvas·Blackboard 인증 상호운용, CI/CD와 부하 테스트가 추가로 필요합니다.
 
 사용자가 업로드한 CSV와 이미지 원본은 실험 Snapshot에 포함하지 않습니다. Snapshot에는 모델 구조, 학습 설정, 데이터 요약과 지표만 저장되며 원본 데이터는 복원 시 다시 선택해야 합니다.
 
@@ -370,21 +444,25 @@ npm run test:all
 
 `data-pipeline-test.mjs`는 CSV parsing, 다중 feature, Train-only scaling, 명시적 train/validation/test 분할, binary label mapping, timestamp 정렬, 시계열 window, 이미지 폴더 label 구조를 검증합니다.
 
-`education-api-test.mjs`는 API 클라이언트의 same-origin 요청과 CSRF 헤더, 서버 오류 변환을 검증합니다.
+`education-api-test.mjs`는 API 클라이언트의 same-origin 요청, CSRF 헤더, MFA, LMS 공급자 점검과 서버 오류 변환을 검증합니다.
 
-`backend_test.py`는 계정 생성과 로그인, 두 대학 tenant 격리, 학생의 대학·강좌 가입, 프로젝트 버전, 제출 자동 검사, NRPS 명단 반영, AGS 성적 전송 계획과 공급자 업데이트를 검증합니다.
+`backend_test.py`는 계정 생성과 로그인, 두 대학 tenant 격리, TOTP MFA·복구 코드, 학생의 대학·강좌 가입, 프로젝트 버전, 제출 자동 검사, NRPS 명단 반영, AGS 성적 전송 계획과 공급자 업데이트를 검증합니다.
 
-`server_api_test.py`는 실제 HTTP 서버에서 HttpOnly·SameSite 세션 쿠키, CSRF 차단, 공급자 수정, LTI 강좌 연결 조회, 모의 LMS를 사용한 NRPS 동기화·AGS 성적 전송과 인증 세션 종료를 검증합니다.
+`server_api_test.py`는 실제 HTTP 서버에서 HttpOnly·SameSite 세션 쿠키, CSRF 차단, 레거시 MFA 로그인, 공급자 수정, LTI 강좌 연결 조회, 모의 LMS를 사용한 NRPS 동기화·AGS 성적 전송과 인증 세션 종료를 검증합니다.
 
-`asgi_test.py`는 FastAPI 포트의 인증·정적 파일 보호·상태 응답과 비동기 NRPS·AGS 흐름을 검증합니다.
+`asgi_test.py`는 FastAPI 포트의 인증·MFA·request ID·Prometheus·정적 파일 보호·상태 응답과 비동기 공급자 점검·NRPS·AGS 흐름을 검증합니다.
 
 `job_queue_test.py`는 암호화된 작업 payload, 성공 후 본문 제거, tenant 범위 조회, 재시도와 최종 실패 상태를 검증합니다.
 
 `migration_test.py`는 빈 SQLite 데이터베이스의 스키마 초기화와 Alembic revision 적용을 검증합니다.
 
+`config_secrets_test.py`는 직접 환경변수 우선순위, `*_FILE` secret 로딩, 오류 메시지의 경로 비노출과 로컬 MFA 키 지속성을 검증합니다.
+
+`lms_interop_test.py`는 모의 Canvas JWKS·OIDC discovery를 사용해 공급자 준비 상태와 실패한 공개키 응답을 검증합니다.
+
 `federation_test.py`는 OIDC/LTI authorization URL, LTI claim, RSA 서명 ID Token, nonce, Private Key JWT 토큰 인증, NRPS 페이지네이션, AGS LineItem·Score 요청을 확인합니다. PyJWT crypto 의존성이 없으면 서명 검증 테스트만 건너뜁니다.
 
-`postgres_test.py`는 `NBL_TEST_POSTGRES_URL`이 있을 때 PostgreSQL 스키마, 이메일 인증, 강좌, 교수 초대, 명단, LTI 공급자 설정을 실제 DB에서 검증합니다.
+`postgres_test.py`는 `NBL_TEST_POSTGRES_URL`이 있을 때 PostgreSQL 스키마, 이메일 인증, TOTP MFA 로그인, 강좌, 교수 초대, 명단, LTI 공급자 설정을 실제 DB에서 검증합니다.
 
 ```bash
 NBL_TEST_POSTGRES_URL='postgresql://postgres:password@127.0.0.1:5432/testdb' \

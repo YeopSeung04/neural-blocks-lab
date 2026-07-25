@@ -5,6 +5,7 @@ import secrets
 import time
 from datetime import datetime, timezone
 
+from config_secrets import config_value
 from database import Database
 
 
@@ -39,7 +40,7 @@ class JobManager:
         executor=None,
     ):
         self.database = Database(database_target)
-        self.redis_url = redis_url or os.environ.get("NBL_REDIS_URL")
+        self.redis_url = redis_url or config_value("NBL_REDIS_URL")
         self.mode = mode or os.environ.get(
             "NBL_JOB_MODE",
             "redis" if self.redis_url else "inline",
@@ -69,7 +70,7 @@ class JobManager:
         self.ensure_schema()
 
     def _create_fernet(self, configured_key):
-        key = configured_key or os.environ.get("NBL_JOB_PAYLOAD_KEY")
+        key = configured_key or config_value("NBL_JOB_PAYLOAD_KEY")
         if not key and self.mode == "inline":
             from cryptography.fernet import Fernet
 
@@ -237,6 +238,20 @@ class JobManager:
                 (auth["user"]["tenantId"], limit),
             ).fetchall()
             return [self.public_job(row) for row in rows]
+
+    def status_counts(self):
+        with self.database.connect() as db:
+            rows = db.execute(
+                """
+                SELECT status, COUNT(*) AS count
+                FROM background_jobs
+                GROUP BY status
+                """
+            ).fetchall()
+            return {
+                row["status"]: int(row["count"])
+                for row in rows
+            }
 
     def public_job(self, row):
         if not row:

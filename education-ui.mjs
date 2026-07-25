@@ -62,6 +62,10 @@ export function mountEducationWorkspace({
     loginForm: document.getElementById("loginForm"),
     loginEmail: document.getElementById("loginEmail"),
     loginPassword: document.getElementById("loginPassword"),
+    mfaChallengeForm: document.getElementById("mfaChallengeForm"),
+    mfaChallengeDescription: document.getElementById("mfaChallengeDescription"),
+    mfaChallengeCode: document.getElementById("mfaChallengeCode"),
+    mfaChallengeCancel: document.getElementById("mfaChallengeCancelButton"),
     registerForm: document.getElementById("registerForm"),
     registrationMode: document.getElementById("registrationMode"),
     registerDisplayName: document.getElementById("registerDisplayName"),
@@ -99,6 +103,18 @@ export function mountEducationWorkspace({
     courseJoinCodeDisplay: document.getElementById("educationCourseJoinCode"),
     courseSelect: document.getElementById("educationCourseSelect"),
     status: document.getElementById("educationStatus"),
+    mfaPanel: document.getElementById("educationMfaPanel"),
+    mfaStatus: document.getElementById("educationMfaStatus"),
+    mfaSetup: document.getElementById("educationMfaSetupButton"),
+    mfaEnableForm: document.getElementById("educationMfaEnableForm"),
+    mfaSecret: document.getElementById("educationMfaSecret"),
+    mfaProvisioningUri: document.getElementById("educationMfaProvisioningUri"),
+    mfaEnableCode: document.getElementById("educationMfaEnableCode"),
+    mfaRecoveryPanel: document.getElementById("educationMfaRecoveryPanel"),
+    mfaRecoveryCodes: document.getElementById("educationMfaRecoveryCodes"),
+    mfaDisableForm: document.getElementById("educationMfaDisableForm"),
+    mfaDisablePassword: document.getElementById("educationMfaDisablePassword"),
+    mfaDisableCode: document.getElementById("educationMfaDisableCode"),
     professorTools: document.getElementById("educationProfessorTools"),
     adminTools: document.getElementById("educationAdminTools"),
     studentTools: document.getElementById("educationStudentTools"),
@@ -189,6 +205,9 @@ export function mountEducationWorkspace({
     jobs: [],
     auditEvents: [],
     activeProjectId: null,
+    mfaChallengeToken: null,
+    mfaSetup: null,
+    mfaRecoveryCodes: [],
   };
   let authReady = Promise.resolve();
 
@@ -245,10 +264,11 @@ export function mountEducationWorkspace({
     }
     const { user, tenant } = state.auth;
     const verification = user.emailVerified ? "" : " · 이메일 인증 필요";
+    const mfa = user.mfaEnabled ? " · MFA" : "";
     elements.accountBadge.textContent =
-      `${user.displayName} · ${roleLabel(user.role)}${verification}`;
+      `${user.displayName} · ${roleLabel(user.role)}${verification}${mfa}`;
     elements.userBadge.textContent =
-      `${user.displayName} · ${roleLabel(user.role)}${verification}`;
+      `${user.displayName} · ${roleLabel(user.role)}${verification}${mfa}`;
     elements.tenantBadge.textContent = `${tenant.name} / ${tenant.slug}`;
     elements.tenantCodePanel.hidden = !tenant.joinCode;
     elements.tenantJoinCode.textContent = tenant.joinCode || "-";
@@ -570,7 +590,12 @@ export function mountEducationWorkspace({
       toggleButton.dataset.providerId = provider.id;
       toggleButton.textContent = provider.enabled ? "비활성화" : "활성화";
       if (provider.enabled) toggleButton.className = "danger";
-      actions.append(editButton, toggleButton);
+      const checkButton = document.createElement("button");
+      checkButton.type = "button";
+      checkButton.dataset.action = "check-provider";
+      checkButton.dataset.providerId = provider.id;
+      checkButton.textContent = "연결 점검";
+      actions.append(editButton, checkButton, toggleButton);
       item.append(actions);
       elements.providerList.append(item);
     }
@@ -628,6 +653,7 @@ export function mountEducationWorkspace({
     const typeLabels = {
       "lti.roster_sync": "LMS 명단 동기화",
       "lti.grade_passback": "LMS 성적 전송",
+      "lti.provider_check": "LMS 공급자 연결 점검",
       "email.send": "이메일 발송",
     };
     const statusLabels = {
@@ -642,8 +668,19 @@ export function mountEducationWorkspace({
       const title = document.createElement("strong");
       title.textContent = typeLabels[job.jobType] || job.jobType;
       const description = document.createElement("p");
-      description.textContent = job.error?.message
-        || `시도 ${job.attempt}/${job.maxAttempts}`;
+      if (job.error?.message) {
+        description.textContent = job.error.message;
+      } else if (job.jobType === "lti.provider_check" && job.result) {
+        const failed = job.result.checks.filter((item) => item.status === "fail");
+        const warnings = job.result.checks.filter(
+          (item) => item.status === "warning",
+        );
+        description.textContent = job.result.ready
+          ? `${job.result.platform} 연결 준비 완료 · 경고 ${warnings.length}개`
+          : `${job.result.platform} 점검 실패 · 필수 오류 ${failed.length}개`;
+      } else {
+        description.textContent = `시도 ${job.attempt}/${job.maxAttempts}`;
+      }
       item.append(
         title,
         description,
@@ -652,6 +689,17 @@ export function mountEducationWorkspace({
           formatDate(job.finishedAt || job.updatedAt),
         ]),
       );
+      if (job.jobType === "lti.provider_check" && job.result?.checks) {
+        const checks = document.createElement("div");
+        checks.className = "education-job-checks";
+        for (const check of job.result.checks) {
+          const row = document.createElement("span");
+          row.className = check.status;
+          row.textContent = `${check.name}: ${check.detail}`;
+          checks.append(row);
+        }
+        item.append(checks);
+      }
       elements.jobList.append(item);
     }
   }
@@ -683,6 +731,24 @@ export function mountEducationWorkspace({
     }
   }
 
+  function renderMfaSecurity() {
+    const eligible =
+      isInstructor() && state.auth?.user?.authProvider === "password";
+    elements.mfaPanel.hidden = !eligible;
+    if (!eligible) return;
+    const enabled = Boolean(state.auth?.user?.mfaEnabled);
+    elements.mfaStatus.textContent = enabled ? "MFA 활성" : "MFA 미설정";
+    elements.mfaSetup.hidden = enabled || Boolean(state.mfaSetup);
+    elements.mfaEnableForm.hidden = enabled || !state.mfaSetup;
+    elements.mfaDisableForm.hidden = !enabled;
+    elements.mfaRecoveryPanel.hidden = !state.mfaRecoveryCodes.length;
+    elements.mfaSecret.textContent = state.mfaSetup?.secret || "-";
+    elements.mfaProvisioningUri.textContent =
+      state.mfaSetup?.provisioningUri || "-";
+    elements.mfaRecoveryCodes.textContent =
+      state.mfaRecoveryCodes.join("\n");
+  }
+
   function renderWorkspace() {
     const course = currentCourse();
     elements.professorTools.hidden = !isInstructor();
@@ -706,6 +772,7 @@ export function mountEducationWorkspace({
     renderLtiServices();
     renderJobs();
     renderAuditEvents();
+    renderMfaSecurity();
   }
 
   async function refreshCourseData() {
@@ -765,7 +832,15 @@ export function mountEducationWorkspace({
     renderWorkspace();
   }
 
+  function resetMfaChallenge() {
+    state.mfaChallengeToken = null;
+    elements.mfaChallengeCode.value = "";
+    elements.mfaChallengeForm.hidden = true;
+    elements.loginForm.hidden = false;
+  }
+
   async function completeAuthentication(auth, message) {
+    resetMfaChallenge();
     state.auth = auth;
     updateIdentity();
     if (!auth.user.emailVerified) {
@@ -933,10 +1008,47 @@ export function mountEducationWorkspace({
         password: elements.loginPassword.value,
       });
       elements.loginPassword.value = "";
+      if (auth.mfaRequired) {
+        state.mfaChallengeToken = auth.challengeToken;
+        elements.loginForm.hidden = true;
+        elements.mfaChallengeForm.hidden = false;
+        elements.mfaChallengeDescription.textContent =
+          `${auth.user.displayName} 계정의 인증 앱 코드 또는 복구 코드를 입력하세요.`;
+        elements.mfaChallengeCode.focus();
+        setAuthStatus("비밀번호를 확인했습니다. 2단계 인증이 필요합니다.");
+        return;
+      }
       await completeAuthentication(auth, `${auth.user.displayName} 계정으로 로그인했습니다.`);
     } catch (error) {
       setAuthStatus(error.message, "error");
     }
+  });
+
+  elements.mfaChallengeForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!state.mfaChallengeToken) {
+      resetMfaChallenge();
+      setAuthStatus("MFA 로그인 요청이 만료되었습니다. 다시 로그인하세요.", "error");
+      return;
+    }
+    try {
+      const auth = await api.verifyMfa(
+        state.mfaChallengeToken,
+        elements.mfaChallengeCode.value,
+      );
+      await completeAuthentication(
+        auth,
+        `${auth.user.displayName} 계정의 2단계 인증을 완료했습니다.`,
+      );
+    } catch (error) {
+      elements.mfaChallengeCode.select();
+      setAuthStatus(error.message, "error");
+    }
+  });
+
+  elements.mfaChallengeCancel.addEventListener("click", () => {
+    resetMfaChallenge();
+    setAuthStatus("비밀번호와 이메일을 다시 입력하세요.");
   });
 
   elements.registerForm.addEventListener("submit", async (event) => {
@@ -1098,9 +1210,62 @@ export function mountEducationWorkspace({
       state.jobs = [];
       state.auditEvents = [];
       state.activeProjectId = null;
+      state.mfaSetup = null;
+      state.mfaRecoveryCodes = [];
+      resetMfaChallenge();
       updateIdentity();
       elements.dialog.close();
       setAuthStatus("로그아웃했습니다.", "success");
+    } catch (error) {
+      setStatus(error.message, "error");
+    }
+  });
+
+  elements.mfaSetup.addEventListener("click", async () => {
+    try {
+      state.mfaSetup = await api.setupMfa();
+      state.mfaRecoveryCodes = [];
+      renderMfaSecurity();
+      elements.mfaEnableCode.focus();
+      setStatus("인증 앱에 Secret을 등록한 뒤 6자리 코드를 입력하세요.", "success");
+    } catch (error) {
+      setStatus(error.message, "error");
+    }
+  });
+
+  elements.mfaEnableForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    try {
+      const result = await api.enableMfa(elements.mfaEnableCode.value);
+      state.auth.user.mfaEnabled = true;
+      state.mfaSetup = null;
+      state.mfaRecoveryCodes = result.recoveryCodes || [];
+      elements.mfaEnableCode.value = "";
+      renderMfaSecurity();
+      updateIdentity();
+      setStatus(
+        "MFA를 활성화했습니다. 표시된 복구 코드를 안전하게 보관하세요.",
+        "success",
+      );
+    } catch (error) {
+      setStatus(error.message, "error");
+    }
+  });
+
+  elements.mfaDisableForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    try {
+      await api.disableMfa(
+        elements.mfaDisablePassword.value,
+        elements.mfaDisableCode.value,
+      );
+      state.auth.user.mfaEnabled = false;
+      state.mfaSetup = null;
+      state.mfaRecoveryCodes = [];
+      elements.mfaDisableForm.reset();
+      renderMfaSecurity();
+      updateIdentity();
+      setStatus("MFA를 해제했습니다.", "success");
     } catch (error) {
       setStatus(error.message, "error");
     }
@@ -1204,6 +1369,32 @@ export function mountEducationWorkspace({
     if (!provider) return;
     if (button.dataset.action === "edit-provider") {
       editIdentityProvider(provider);
+      return;
+    }
+    if (button.dataset.action === "check-provider") {
+      try {
+        button.disabled = true;
+        setStatus(`${provider.name} 연결 점검 작업을 등록하는 중입니다.`);
+        const queued = await api.queueIdentityProviderCheck(provider.id);
+        state.jobs = await api.listJobs(30);
+        renderJobs();
+        const completed = await api.waitForJob(queued);
+        state.jobs = await api.listJobs(30);
+        renderJobs();
+        const failedChecks = completed.result.checks.filter(
+          (item) => item.status === "fail",
+        );
+        setStatus(
+          failedChecks.length
+            ? `${provider.name} 점검 실패: ${failedChecks.map((item) => item.name).join(", ")}`
+            : `${completed.result.platform} 연결 준비 상태를 확인했습니다.`,
+          failedChecks.length ? "error" : "success",
+        );
+      } catch (error) {
+        setStatus(error.message, "error");
+      } finally {
+        button.disabled = false;
+      }
       return;
     }
     if (button.dataset.action !== "toggle-provider") return;

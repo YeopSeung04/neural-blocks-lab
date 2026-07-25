@@ -337,6 +337,72 @@ output {
   color: #b9f5cf;
 }
 
+.education-security-panel {
+  border-left: 3px solid var(--green);
+}
+
+.education-security-panel > p,
+.education-recovery-codes p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.education-security-values {
+  display: grid;
+  gap: 7px;
+  margin: 0;
+}
+
+.education-security-values > div {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.education-security-values dt {
+  color: var(--muted);
+  font-size: 9px;
+}
+
+.education-security-values dd {
+  min-width: 0;
+  margin: 0;
+}
+
+.education-security-values code {
+  display: block;
+  padding: 7px;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  color: var(--cyan);
+  background: var(--surface-2);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 9px;
+  line-height: 1.45;
+}
+
+.education-recovery-codes {
+  display: grid;
+  gap: 6px;
+  padding: 9px;
+  border: 1px solid #32735a;
+  border-radius: 6px;
+  background: #13271f;
+}
+
+.education-recovery-codes pre {
+  margin: 0;
+  padding: 8px;
+  overflow-x: auto;
+  border-radius: 5px;
+  color: #b9f5cf;
+  background: #0b1712;
+  font: 10px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
 .education-professor-tools {
   grid-template-columns: 0.8fr 1.2fr;
   gap: 10px;
@@ -515,6 +581,32 @@ output {
 
 .education-list-item.job.running {
   border-left-color: var(--yellow);
+}
+
+.education-job-checks {
+  display: grid;
+  gap: 3px;
+}
+
+.education-job-checks span {
+  padding: 4px 5px;
+  border-radius: 4px;
+  color: var(--muted);
+  background: #151c25;
+  font-size: 8px;
+  line-height: 1.35;
+}
+
+.education-job-checks span.pass {
+  color: #b9f5cf;
+}
+
+.education-job-checks span.warning {
+  color: #f7e9b1;
+}
+
+.education-job-checks span.fail {
+  color: #ffb7b7;
 }
 
 .education-list-item.audit {

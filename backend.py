@@ -8,12 +8,22 @@ from datetime import datetime, timedelta, timezone
 
 from database import Database, DatabaseIntegrityError
 from mailer import Mailer
+from mfa_security import (
+    MfaCipher,
+    MfaConfigurationError,
+    new_recovery_codes,
+    new_totp_secret,
+    normalize_recovery_code,
+    provisioning_uri,
+    verify_totp,
+)
 
 
 SESSION_DAYS = 7
 EMAIL_VERIFICATION_HOURS = 24
 PASSWORD_RESET_MINUTES = 60
 INVITATION_DAYS = 7
+MFA_CHALLENGE_MINUTES = 5
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 SLUG_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{2,38}[a-z0-9]$")
 MODEL_FAMILIES = {"any", "mlp", "cnn", "rnn", "gan"}
@@ -105,12 +115,14 @@ class NeuralBlocksBackend:
         mailer=None,
         base_url="http://127.0.0.1:8770",
         expose_dev_tokens=True,
+        mfa_key=None,
     ):
         self.database = Database(database_target)
         self.database_path = self.database.target
         self.mailer = mailer or Mailer()
         self.base_url = base_url.rstrip("/")
         self.expose_dev_tokens = expose_dev_tokens
+        self.mfa_cipher = MfaCipher(mfa_key)
         self.initialize()
 
     def connect(self):
@@ -141,6 +153,10 @@ class NeuralBlocksBackend:
                     email_verified_at TEXT,
                     auth_provider TEXT NOT NULL DEFAULT 'password',
                     external_subject TEXT,
+                    mfa_secret_encrypted TEXT,
+                    mfa_pending_secret_encrypted TEXT,
+                    mfa_enabled_at TEXT,
+                    mfa_recovery_hashes_json TEXT NOT NULL DEFAULT '[]',
                     created_at TEXT NOT NULL
                 );
 
@@ -149,6 +165,14 @@ class NeuralBlocksBackend:
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                     csrf_token TEXT NOT NULL,
                     expires_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS mfa_challenges (
+                    token_hash TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    expires_at TEXT NOT NULL,
+                    used_at TEXT,
                     created_at TEXT NOT NULL
                 );
 
@@ -369,6 +393,8 @@ class NeuralBlocksBackend:
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_users_tenant ON users(tenant_id);
+                CREATE INDEX IF NOT EXISTS idx_mfa_challenges_user
+                    ON mfa_challenges(user_id, created_at);
                 CREATE INDEX IF NOT EXISTS idx_courses_tenant ON courses(tenant_id);
                 CREATE INDEX IF NOT EXISTS idx_assignments_course ON assignments(tenant_id, course_id);
                 CREATE INDEX IF NOT EXISTS idx_projects_course ON projects(tenant_id, course_id);
@@ -391,6 +417,26 @@ class NeuralBlocksBackend:
             "TEXT NOT NULL DEFAULT 'password'",
         )
         self.database.add_column_if_missing("users", "external_subject", "TEXT")
+        self.database.add_column_if_missing(
+            "users",
+            "mfa_secret_encrypted",
+            "TEXT",
+        )
+        self.database.add_column_if_missing(
+            "users",
+            "mfa_pending_secret_encrypted",
+            "TEXT",
+        )
+        self.database.add_column_if_missing(
+            "users",
+            "mfa_enabled_at",
+            "TEXT",
+        )
+        self.database.add_column_if_missing(
+            "users",
+            "mfa_recovery_hashes_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )
         self.database.add_column_if_missing(
             "identity_providers",
             "service_token_auth_method",
@@ -464,6 +510,55 @@ class NeuralBlocksBackend:
             (session_hash(token), user_id, csrf, iso_time(expires_at), iso_time(created_at)),
         )
         return token, csrf
+
+    def create_mfa_challenge(self, db, user_id):
+        token = secrets.token_urlsafe(32)
+        now = utc_now()
+        db.execute(
+            "DELETE FROM mfa_challenges WHERE expires_at <= ? OR used_at IS NOT NULL",
+            (iso_time(now),),
+        )
+        db.execute(
+            """
+            INSERT INTO mfa_challenges(
+                token_hash, user_id, expires_at, used_at, created_at
+            ) VALUES (?, ?, ?, NULL, ?)
+            """,
+            (
+                session_hash(token),
+                user_id,
+                iso_time(now + timedelta(minutes=MFA_CHALLENGE_MINUTES)),
+                iso_time(now),
+            ),
+        )
+        return token
+
+    def decrypt_mfa_secret(self, encrypted):
+        try:
+            return self.mfa_cipher.decrypt(encrypted)
+        except MfaConfigurationError as error:
+            raise ApiError(
+                503,
+                "MFA encryption key is unavailable",
+                "mfa_configuration_error",
+            ) from error
+
+    def consume_mfa_factor(self, db, user, code):
+        secret = self.decrypt_mfa_secret(user["mfa_secret_encrypted"])
+        if verify_totp(secret, code):
+            return "totp"
+        normalized = normalize_recovery_code(code)
+        if normalized:
+            digest = session_hash(normalized)
+            hashes = parse_json(user["mfa_recovery_hashes_json"], [])
+            if digest in hashes:
+                hashes.remove(digest)
+                db.execute(
+                    "UPDATE users SET mfa_recovery_hashes_json = ? WHERE id = ?",
+                    (compact_json(hashes), user["id"]),
+                )
+                return "recovery"
+        return None
 
     def record_audit(
         self,
@@ -681,6 +776,32 @@ class NeuralBlocksBackend:
             _, digest = password_digest(password, row["password_salt"])
             if not hmac.compare_digest(digest, row["password_hash"]):
                 raise ApiError(401, "Email or password is incorrect", "invalid_credentials")
+            if (
+                row["mfa_enabled_at"]
+                and row["mfa_secret_encrypted"]
+                and row["role"] in ("admin", "professor")
+            ):
+                challenge = self.create_mfa_challenge(db, row["id"])
+                self.record_audit(
+                    db,
+                    "user.mfa_challenge_created",
+                    row["tenant_id"],
+                    row["id"],
+                    "user",
+                    row["id"],
+                    {"provider": "password"},
+                    request_context,
+                )
+                return {
+                    "mfaRequired": True,
+                    "challengeToken": challenge,
+                    "expiresInSeconds": MFA_CHALLENGE_MINUTES * 60,
+                    "user": {
+                        "email": row["email"],
+                        "displayName": row["display_name"],
+                        "role": row["role"],
+                    },
+                }
             token, csrf = self.create_session(db, row["id"])
             self.record_audit(
                 db,
@@ -697,6 +818,217 @@ class NeuralBlocksBackend:
         auth["sessionToken"] = token
         return auth
 
+    def complete_mfa_login(self, payload, request_context=None):
+        challenge_token = required_text(
+            payload.get("challengeToken"),
+            "MFA challenge token",
+            200,
+        )
+        code = required_text(payload.get("code"), "MFA code", 100)
+        now = utc_now()
+        with self.connect() as db:
+            row = db.execute(
+                """
+                SELECT mc.*, u.*
+                FROM mfa_challenges mc
+                JOIN users u ON u.id = mc.user_id
+                WHERE mc.token_hash = ?
+                """,
+                (session_hash(challenge_token),),
+            ).fetchone()
+            if not row or row["used_at"]:
+                raise ApiError(401, "MFA challenge is invalid", "invalid_mfa_challenge")
+            expires_at = datetime.fromisoformat(
+                row["expires_at"].replace("Z", "+00:00")
+            )
+            if expires_at <= now:
+                raise ApiError(401, "MFA challenge has expired", "expired_mfa_challenge")
+            method = self.consume_mfa_factor(db, row, code)
+            if not method:
+                self.record_audit(
+                    db,
+                    "user.mfa_failed",
+                    row["tenant_id"],
+                    row["user_id"],
+                    "user",
+                    row["user_id"],
+                    {},
+                    request_context,
+                )
+                raise ApiError(401, "MFA code is incorrect", "invalid_mfa_code")
+            db.execute(
+                "UPDATE mfa_challenges SET used_at = ? WHERE token_hash = ?",
+                (iso_time(now), session_hash(challenge_token)),
+            )
+            token, csrf = self.create_session(db, row["user_id"])
+            self.record_audit(
+                db,
+                "user.mfa_verified",
+                row["tenant_id"],
+                row["user_id"],
+                "session",
+                None,
+                {"method": method},
+                request_context,
+            )
+        auth = self.authenticate(token)
+        auth["csrfToken"] = csrf
+        auth["sessionToken"] = token
+        return auth
+
+    def setup_mfa(self, auth, request_context=None):
+        self.require_role(auth, "admin", "professor")
+        self.require_verified(auth)
+        if auth["user"].get("authProvider") != "password":
+            raise ApiError(
+                409,
+                "MFA for federated accounts must be managed by the university identity provider",
+                "federated_mfa_required",
+            )
+        secret = new_totp_secret()
+        try:
+            encrypted = self.mfa_cipher.encrypt(secret)
+        except MfaConfigurationError as error:
+            raise ApiError(
+                503,
+                "MFA encryption key is unavailable",
+                "mfa_configuration_error",
+            ) from error
+        with self.connect() as db:
+            user = db.execute(
+                "SELECT * FROM users WHERE id = ?",
+                (auth["user"]["id"],),
+            ).fetchone()
+            if not user:
+                raise ApiError(404, "User was not found", "not_found")
+            if user["mfa_enabled_at"]:
+                raise ApiError(409, "MFA is already enabled", "mfa_already_enabled")
+            db.execute(
+                """
+                UPDATE users
+                SET mfa_pending_secret_encrypted = ?
+                WHERE id = ?
+                """,
+                (encrypted, user["id"]),
+            )
+            self.record_audit(
+                db,
+                "user.mfa_setup_started",
+                user["tenant_id"],
+                user["id"],
+                "user",
+                user["id"],
+                {},
+                request_context,
+            )
+        return {
+            "status": "pending",
+            "secret": secret,
+            "provisioningUri": provisioning_uri(
+                secret,
+                auth["user"]["email"],
+                f"Neural Blocks Lab - {auth['tenant']['name']}",
+            ),
+        }
+
+    def enable_mfa(self, auth, payload, request_context=None):
+        self.require_role(auth, "admin", "professor")
+        self.require_verified(auth)
+        code = required_text(payload.get("code"), "MFA code", 100)
+        with self.connect() as db:
+            user = db.execute(
+                "SELECT * FROM users WHERE id = ?",
+                (auth["user"]["id"],),
+            ).fetchone()
+            if not user or not user["mfa_pending_secret_encrypted"]:
+                raise ApiError(409, "MFA setup has not been started", "mfa_setup_missing")
+            secret = self.decrypt_mfa_secret(user["mfa_pending_secret_encrypted"])
+            if not verify_totp(secret, code):
+                raise ApiError(400, "MFA code is incorrect", "invalid_mfa_code")
+            recovery_codes = new_recovery_codes()
+            recovery_hashes = [
+                session_hash(normalize_recovery_code(item))
+                for item in recovery_codes
+            ]
+            enabled_at = iso_time()
+            db.execute(
+                """
+                UPDATE users
+                SET mfa_secret_encrypted = mfa_pending_secret_encrypted,
+                    mfa_pending_secret_encrypted = NULL,
+                    mfa_enabled_at = ?,
+                    mfa_recovery_hashes_json = ?
+                WHERE id = ?
+                """,
+                (
+                    enabled_at,
+                    compact_json(recovery_hashes),
+                    user["id"],
+                ),
+            )
+            self.record_audit(
+                db,
+                "user.mfa_enabled",
+                user["tenant_id"],
+                user["id"],
+                "user",
+                user["id"],
+                {"recoveryCodeCount": len(recovery_codes)},
+                request_context,
+            )
+        return {
+            "status": "enabled",
+            "mfaEnabled": True,
+            "enabledAt": enabled_at,
+            "recoveryCodes": recovery_codes,
+        }
+
+    def disable_mfa(self, auth, payload, request_context=None):
+        self.require_role(auth, "admin", "professor")
+        password = str(payload.get("password") or "")
+        code = required_text(payload.get("code"), "MFA code", 100)
+        with self.connect() as db:
+            user = db.execute(
+                "SELECT * FROM users WHERE id = ?",
+                (auth["user"]["id"],),
+            ).fetchone()
+            if not user or not user["mfa_enabled_at"]:
+                raise ApiError(409, "MFA is not enabled", "mfa_not_enabled")
+            if len(password) < 10 or len(password) > 256:
+                raise ApiError(401, "Password is incorrect", "invalid_credentials")
+            _, digest = password_digest(password, user["password_salt"])
+            if not hmac.compare_digest(digest, user["password_hash"]):
+                raise ApiError(401, "Password is incorrect", "invalid_credentials")
+            method = self.consume_mfa_factor(db, user, code)
+            if not method:
+                raise ApiError(401, "MFA code is incorrect", "invalid_mfa_code")
+            db.execute(
+                """
+                UPDATE users
+                SET mfa_secret_encrypted = NULL,
+                    mfa_pending_secret_encrypted = NULL,
+                    mfa_enabled_at = NULL,
+                    mfa_recovery_hashes_json = '[]'
+                WHERE id = ?
+                """,
+                (user["id"],),
+            )
+            db.execute(
+                "DELETE FROM mfa_challenges WHERE user_id = ?",
+                (user["id"],),
+            )
+            self.record_audit(
+                db,
+                "user.mfa_disabled",
+                user["tenant_id"],
+                user["id"],
+                "user",
+                user["id"],
+                {"method": method},
+                request_context,
+            )
+        return {"status": "disabled", "mfaEnabled": False}
+
     def authenticate(self, token):
         if not token:
             raise ApiError(401, "Authentication is required", "unauthorized")
@@ -706,7 +1038,7 @@ class NeuralBlocksBackend:
                 SELECT
                     s.csrf_token, s.expires_at,
                     u.id AS user_id, u.email, u.display_name, u.role, u.tenant_id,
-                    u.email_verified_at, u.auth_provider,
+                    u.email_verified_at, u.auth_provider, u.mfa_enabled_at,
                     t.name AS tenant_name, t.slug AS tenant_slug, t.join_code AS tenant_join_code
                 FROM sessions s
                 JOIN users u ON u.id = s.user_id
@@ -733,6 +1065,7 @@ class NeuralBlocksBackend:
                     "tenantId": row["tenant_id"],
                     "emailVerified": bool(row["email_verified_at"]),
                     "authProvider": row["auth_provider"],
+                    "mfaEnabled": bool(row["mfa_enabled_at"]),
                 },
                 "tenant": {
                     "id": row["tenant_id"],
@@ -751,7 +1084,7 @@ class NeuralBlocksBackend:
                 """
                 SELECT
                     u.id AS user_id, u.email, u.display_name, u.role, u.tenant_id,
-                    u.email_verified_at, u.auth_provider,
+                    u.email_verified_at, u.auth_provider, u.mfa_enabled_at,
                     t.name AS tenant_name, t.slug AS tenant_slug,
                     t.join_code AS tenant_join_code
                 FROM users u
@@ -771,6 +1104,7 @@ class NeuralBlocksBackend:
                     "tenantId": row["tenant_id"],
                     "emailVerified": bool(row["email_verified_at"]),
                     "authProvider": row["auth_provider"],
+                    "mfaEnabled": bool(row["mfa_enabled_at"]),
                 },
                 "tenant": {
                     "id": row["tenant_id"],
@@ -1676,6 +2010,22 @@ class NeuralBlocksBackend:
                 self.identity_provider_payload(row, include_private=True)
                 for row in rows
             ]
+
+    def get_identity_provider_for_auth(self, auth, provider_id):
+        self.require_role(auth, "admin")
+        with self.connect() as db:
+            row = db.execute(
+                """
+                SELECT p.*, t.slug AS tenant_slug, t.name AS tenant_name
+                FROM identity_providers p
+                JOIN tenants t ON t.id = p.tenant_id
+                WHERE p.id = ? AND p.tenant_id = ?
+                """,
+                (provider_id, auth["user"]["tenantId"]),
+            ).fetchone()
+            if not row:
+                raise ApiError(404, "Identity provider was not found", "not_found")
+            return row_dict(row)
 
     def public_identity_providers(self, tenant_slug):
         tenant_slug = required_text(tenant_slug, "Tenant slug", 40).lower()

@@ -46,6 +46,29 @@ const queue = [
       result: { status: "sent", score: 94 },
     },
   }),
+  response(200, {
+    user: { id: "user_1", displayName: "Admin", mfaEnabled: true },
+    csrfToken: "csrf-token",
+  }),
+  response(200, {
+    status: "pending",
+    secret: "TOTPSECRET",
+    provisioningUri: "otpauth://totp/NeuralBlocks",
+  }),
+  response(200, {
+    status: "enabled",
+    recoveryCodes: ["AAAA-BBBB-CCCC"],
+  }),
+  response(200, {
+    status: "disabled",
+  }),
+  response(202, {
+    job: {
+      id: "job_provider",
+      status: "succeeded",
+      result: { ready: true, platform: "Canvas" },
+    },
+  }),
   response(403, {
     error: { code: "forbidden", message: "Denied" },
   }),
@@ -71,6 +94,12 @@ const rosterJob = await api.queueLtiRosterSync("course_1");
 const gradeJob = await api.queueLtiGrade("submission_1");
 assert.equal((await api.waitForJob(rosterJob)).result.received, 12);
 assert.equal((await api.waitForJob(gradeJob)).result.score, 94);
+await api.verifyMfa("mfa-challenge", "123456");
+await api.setupMfa();
+await api.enableMfa("123456");
+await api.disableMfa("password-1234", "123456");
+const providerJob = await api.queueIdentityProviderCheck("provider_1");
+assert.equal(providerJob.result.platform, "Canvas");
 assert.equal(requests[1].options.headers["X-CSRF-Token"], undefined);
 assert.equal(requests[2].options.headers["X-CSRF-Token"], "csrf-token");
 assert.equal(requests[4].options.headers["X-CSRF-Token"], "csrf-token");
@@ -79,6 +108,9 @@ assert.equal(requests[5].options.headers["X-CSRF-Token"], "csrf-token");
 assert.equal(requests[6].options.method, "GET");
 assert.equal(requests[7].options.headers["X-CSRF-Token"], "csrf-token");
 assert.equal(requests[8].path, "/api/submissions/submission_1/lti-grade-passback");
+assert.equal(requests[9].options.headers["X-CSRF-Token"], undefined);
+assert.equal(requests[10].options.headers["X-CSRF-Token"], "csrf-token");
+assert.equal(requests[13].path, "/api/admin/identity-providers/provider_1/check");
 assert.equal(requests[2].options.credentials, "same-origin");
 
 await assert.rejects(

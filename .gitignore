@@ -8,3 +8,6 @@ __pycache__/
 *.db-shm
 *.db-wal
 .venv/
+secrets/
+*.key
+*.pem

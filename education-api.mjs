@@ -77,6 +77,35 @@ export class EducationApi {
     });
   }
 
+  async verifyMfa(challengeToken, code) {
+    return this.request("/api/auth/mfa/verify", {
+      method: "POST",
+      body: { challengeToken, code },
+      csrf: false,
+    });
+  }
+
+  async setupMfa() {
+    return this.request("/api/auth/mfa/setup", {
+      method: "POST",
+      body: {},
+    });
+  }
+
+  async enableMfa(code) {
+    return this.request("/api/auth/mfa/enable", {
+      method: "POST",
+      body: { code },
+    });
+  }
+
+  async disableMfa(password, code) {
+    return this.request("/api/auth/mfa/disable", {
+      method: "POST",
+      body: { password, code },
+    });
+  }
+
   async register(payload) {
     return this.request("/api/auth/register", {
       method: "POST",
@@ -203,6 +232,14 @@ export class EducationApi {
       `/api/admin/identity-providers/${encodeURIComponent(providerId)}`,
       { method: "PUT", body: payload },
     )).provider;
+  }
+
+  async queueIdentityProviderCheck(providerId) {
+    const data = await this.request(
+      `/api/admin/identity-providers/${encodeURIComponent(providerId)}/check`,
+      { method: "POST", body: {} },
+    );
+    return data.job;
   }
 
   async getLtiCourseService(courseId) {

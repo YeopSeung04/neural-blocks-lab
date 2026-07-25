@@ -6,6 +6,7 @@ from federation import (
     fetch_nrps_members,
     post_ags_score,
 )
+from lms_interop import check_identity_provider
 from mailer import Mailer
 
 
@@ -25,6 +26,7 @@ class JobTaskRunner:
             "email.send": self.send_email,
             "lti.roster_sync": self.sync_lti_roster,
             "lti.grade_passback": self.send_lti_grade,
+            "lti.provider_check": self.check_lti_provider,
         }
         handler = handlers.get(job_type)
         if not handler:
@@ -46,6 +48,17 @@ class JobTaskRunner:
             payload["subject"],
             payload["text"],
             payload.get("metadata"),
+        )
+
+    def check_lti_provider(self, payload):
+        auth = self.worker_auth(payload["userId"])
+        provider = self.backend.get_identity_provider_for_auth(
+            auth,
+            payload["providerId"],
+        )
+        return check_identity_provider(
+            provider,
+            self.backend.base_url,
         )
 
     def sync_lti_roster(self, payload):

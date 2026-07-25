@@ -1,13 +1,14 @@
 import base64
 import hmac
 import json
-import os
 import re
 import time
 import uuid
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
+
+from config_secrets import config_value
 
 
 NRPS_MEMBERSHIP_SCOPE = (
@@ -78,7 +79,7 @@ def lti_authorization_url(
 
 def exchange_oidc_code(provider, code, redirect_uri):
     secret_environment = provider.get("client_secret_env")
-    client_secret = os.environ.get(secret_environment) if secret_environment else None
+    client_secret = config_value(secret_environment) if secret_environment else None
     if secret_environment and client_secret is None:
         raise FederationError(
             f"OIDC client secret environment variable is missing: {secret_environment}",
@@ -222,7 +223,7 @@ def _service_secret(provider, environment_key):
             "lti_service_credential_missing",
             503,
         )
-    value = os.environ.get(environment_name)
+    value = config_value(environment_name)
     if not value:
         raise FederationError(
             f"LTI service credential environment variable is missing: {environment_name}",

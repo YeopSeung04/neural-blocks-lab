@@ -1,0 +1,24 @@
+services:
+  app:
+    environment:
+      NBL_BASE_URL: https://localhost:8443
+      NBL_SECURE_COOKIES: "1"
+      NBL_EXPOSE_DEV_TOKENS: "0"
+      NBL_METRICS_TOKEN: local-prometheus-only
+
+  caddy:
+    image: caddy:2.11.4-alpine
+    depends_on:
+      app:
+        condition: service_started
+    ports:
+      - "8081:8081"
+      - "8443:8443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - neural-blocks-caddy-data:/data
+      - neural-blocks-caddy-config:/config
+
+volumes:
+  neural-blocks-caddy-data:
+  neural-blocks-caddy-config:

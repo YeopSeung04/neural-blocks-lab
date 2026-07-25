@@ -3,6 +3,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import pyotp
+from cryptography.fernet import Fernet
+
 from backend import ApiError, NeuralBlocksBackend
 from mailer import MemoryMailer
 
@@ -14,6 +17,7 @@ class BackendTest(unittest.TestCase):
         self.backend = NeuralBlocksBackend(
             Path(self.temp.name) / "test.db",
             mailer=self.mailer,
+            mfa_key=Fernet.generate_key().decode("ascii"),
         )
 
     def tearDown(self):
@@ -227,6 +231,78 @@ class BackendTest(unittest.TestCase):
         self.assertIn("course.member_removed", event_types)
         self.assertIn("identity_provider.created", event_types)
         self.assertGreaterEqual(len(self.mailer.messages), 4)
+
+    def test_admin_totp_mfa_and_single_use_recovery_code(self):
+        registration = self.register_institution("mfa")
+        admin = self.backend.authenticate(registration["sessionToken"])
+        setup = self.backend.setup_mfa(admin)
+        totp = pyotp.TOTP(setup["secret"])
+        enabled = self.backend.enable_mfa(admin, {"code": totp.now()})
+        self.assertTrue(enabled["mfaEnabled"])
+        self.assertEqual(len(enabled["recoveryCodes"]), 10)
+        self.assertTrue(
+            self.backend.authenticate(registration["sessionToken"])["user"][
+                "mfaEnabled"
+            ]
+        )
+
+        login = self.backend.login({
+            "email": "professor-mfa@example.edu",
+            "password": "correct-horse-battery-staple",
+        })
+        self.assertTrue(login["mfaRequired"])
+        self.assertNotIn("sessionToken", login)
+        with self.assertRaises(ApiError) as invalid:
+            self.backend.complete_mfa_login({
+                "challengeToken": login["challengeToken"],
+                "code": "000000",
+            })
+        self.assertEqual(invalid.exception.code, "invalid_mfa_code")
+
+        verified = self.backend.complete_mfa_login({
+            "challengeToken": login["challengeToken"],
+            "code": totp.now(),
+        })
+        self.assertTrue(verified["user"]["mfaEnabled"])
+        with self.assertRaises(ApiError) as replay:
+            self.backend.complete_mfa_login({
+                "challengeToken": login["challengeToken"],
+                "code": totp.now(),
+            })
+        self.assertEqual(replay.exception.code, "invalid_mfa_challenge")
+
+        recovery_login = self.backend.login({
+            "email": "professor-mfa@example.edu",
+            "password": "correct-horse-battery-staple",
+        })
+        recovered = self.backend.complete_mfa_login({
+            "challengeToken": recovery_login["challengeToken"],
+            "code": enabled["recoveryCodes"][0],
+        })
+        self.assertEqual(recovered["user"]["email"], "professor-mfa@example.edu")
+
+        reused_login = self.backend.login({
+            "email": "professor-mfa@example.edu",
+            "password": "correct-horse-battery-staple",
+        })
+        with self.assertRaises(ApiError) as reused:
+            self.backend.complete_mfa_login({
+                "challengeToken": reused_login["challengeToken"],
+                "code": enabled["recoveryCodes"][0],
+            })
+        self.assertEqual(reused.exception.code, "invalid_mfa_code")
+
+        active_auth = self.backend.authenticate(verified["sessionToken"])
+        disabled = self.backend.disable_mfa(active_auth, {
+            "password": "correct-horse-battery-staple",
+            "code": totp.now(),
+        })
+        self.assertFalse(disabled["mfaEnabled"])
+        direct_login = self.backend.login({
+            "email": "professor-mfa@example.edu",
+            "password": "correct-horse-battery-staple",
+        })
+        self.assertIn("sessionToken", direct_login)
 
     def test_lti_roster_grade_passback_plan_and_provider_update(self):
         registration = self.register_institution("lti")

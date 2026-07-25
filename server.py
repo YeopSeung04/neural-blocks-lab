@@ -12,6 +12,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 from backend import ApiError, NeuralBlocksBackend, iso_time, parse_json
+from config_secrets import config_value, local_fernet_key
 from federation import (
     FederationError,
     create_ags_line_item,
@@ -27,11 +28,11 @@ from mailer import Mailer
 from system_metrics import collect_metrics
 
 ROOT = Path(__file__).resolve().parent
-DATABASE_TARGET = os.environ.get(
+DATABASE_TARGET = config_value(
     "NBL_DATABASE_URL",
     os.environ.get("NBL_DATABASE_PATH", ROOT / ".data" / "neural_blocks.db"),
 )
-BASE_URL = os.environ.get("NBL_BASE_URL", "http://127.0.0.1:8770").rstrip("/")
+BASE_URL = config_value("NBL_BASE_URL", "http://127.0.0.1:8770").rstrip("/")
 EXPOSE_DEV_TOKENS = os.environ.get("NBL_EXPOSE_DEV_TOKENS", "1") == "1"
 AUTH_WINDOW_SECONDS = 15 * 60
 AUTH_MAX_ATTEMPTS = 12
@@ -44,6 +45,10 @@ BACKEND = NeuralBlocksBackend(
     mailer=Mailer(ROOT / ".data" / "mail-outbox.jsonl"),
     base_url=BASE_URL,
     expose_dev_tokens=EXPOSE_DEV_TOKENS,
+    mfa_key=local_fernet_key(
+        "NBL_MFA_KEY",
+        ROOT / ".data" / "mfa-fernet.key",
+    ),
 )
 
 
@@ -111,7 +116,13 @@ class NeuralBlocksHandler(SimpleHTTPRequestHandler):
             "requirements.txt",
             "readme.md",
             "alembic.ini",
+            "prometheus.yml",
+            "neural-blocks-alerts.yml",
         }:
+            return True
+        if filename.startswith("caddyfile"):
+            return True
+        if filename.startswith("docker-compose.") and filename.endswith(".yml"):
             return True
         return (
             filename.endswith((
@@ -516,6 +527,7 @@ class NeuralBlocksHandler(SimpleHTTPRequestHandler):
             public_auth_paths = {
                 "/api/auth/register",
                 "/api/auth/login",
+                "/api/auth/mfa/verify",
                 "/api/auth/invitations/accept",
                 "/api/auth/verify-email",
                 "/api/auth/resend-verification",
@@ -537,6 +549,22 @@ class NeuralBlocksHandler(SimpleHTTPRequestHandler):
                     return
                 if path == "/api/auth/login":
                     auth = self.backend.login(payload, self.request_context())
+                    token = auth.pop("sessionToken", None)
+                    self.send_json(
+                        200,
+                        auth,
+                        (
+                            [("Set-Cookie", self.session_cookie(token))]
+                            if token
+                            else None
+                        ),
+                    )
+                    return
+                if path == "/api/auth/mfa/verify":
+                    auth = self.backend.complete_mfa_login(
+                        payload,
+                        self.request_context(),
+                    )
                     token = auth.pop("sessionToken")
                     self.send_json(
                         200,
@@ -587,6 +615,32 @@ class NeuralBlocksHandler(SimpleHTTPRequestHandler):
                     200,
                     {"status": "logged_out"},
                     [("Set-Cookie", self.session_cookie("", clear=True))],
+                )
+                return
+            if path == "/api/auth/mfa/setup":
+                self.send_json(
+                    200,
+                    self.backend.setup_mfa(auth, self.request_context()),
+                )
+                return
+            if path == "/api/auth/mfa/enable":
+                self.send_json(
+                    200,
+                    self.backend.enable_mfa(
+                        auth,
+                        payload,
+                        self.request_context(),
+                    ),
+                )
+                return
+            if path == "/api/auth/mfa/disable":
+                self.send_json(
+                    200,
+                    self.backend.disable_mfa(
+                        auth,
+                        payload,
+                        self.request_context(),
+                    ),
                 )
                 return
             if path == "/api/courses":
