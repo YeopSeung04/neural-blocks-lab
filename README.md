@@ -57,6 +57,24 @@ docker compose \
 
 로컬 Caddy는 내부 CA 인증서를 사용하고 HSTS를 보내지 않습니다. 실제 도메인 배포에서는 `Caddyfile.production.example`을 기준으로 `NBL_DOMAIN`을 설정하면 Caddy가 공개 인증서를 관리하고 HSTS를 적용합니다.
 
+### Google Cloud 운영 배포
+
+첫 유료 대학 파일럿의 권장 구성은 Cloud Run API, Cloud Run Worker Pool, Cloud Run migration job, Cloud SQL PostgreSQL, Memorystore Redis와 Secret Manager입니다.
+
+```bash
+cp deploy/gcp/runtime.env.example deploy/gcp/runtime.env
+./deploy/gcp/bootstrap.sh deploy/gcp/runtime.env
+
+# Cloud SQL, Memorystore와 secret version을 준비한 뒤 실행
+./deploy/gcp/deploy.sh deploy/gcp/runtime.env
+```
+
+- 배포 절차: `deploy/gcp/README.md`
+- Google Cloud와 네이버 클라우드 선택 근거: `docs/cloud-deployment-decision.md`
+- GitHub 수동 배포: `.github/workflows/gcp-deploy.yml`
+
+현재 신경망 학습은 브라우저 TensorFlow.js에서 실행되므로 API 서버에는 GPU가 필요하지 않습니다. 서버 기반 대규모 이미지·LLM 학습을 추가할 때는 API와 분리된 Vertex AI Custom Job 또는 격리된 GPU 작업으로 확장합니다.
+
 ## 현재 기능
 
 - Dense + ReLU, Tanh, Sigmoid 블록 추가
@@ -128,6 +146,9 @@ docker compose \
 - Prometheus 요청 수·지연시간·진행 중 요청·작업 상태 metric
 - API 오류율·p95 지연시간·백그라운드 작업 실패 경보 규칙
 - Caddy HTTPS reverse proxy 로컬 배포 오버레이
+- Cloud Run API·Worker Pool·migration job 배포 스크립트
+- GitHub Workload Identity Federation 기반 수동 배포 workflow
+- Worker `/healthz`·`/readyz`와 일시 장애 재시도 backoff
 - Moodle·Canvas·Blackboard LTI 공급자 유형 감지와 연결 점검 작업
 - LMS endpoint, 서비스 자격증명, JWKS 공개키, OIDC discovery 검사
 
@@ -453,6 +474,8 @@ npm run test:all
 `asgi_test.py`는 FastAPI 포트의 인증·MFA·request ID·Prometheus·정적 파일 보호·상태 응답과 비동기 공급자 점검·NRPS·AGS 흐름을 검증합니다.
 
 `job_queue_test.py`는 암호화된 작업 payload, 성공 후 본문 제거, tenant 범위 조회, 재시도와 최종 실패 상태를 검증합니다.
+
+`job_worker_test.py`는 worker liveness/readiness 응답, 복구된 작업 수, 연속 오류에 따른 readiness 저하와 정상 작업 후 회복을 검증합니다.
 
 `migration_test.py`는 빈 SQLite 데이터베이스의 스키마 초기화와 Alembic revision 적용을 검증합니다.
 

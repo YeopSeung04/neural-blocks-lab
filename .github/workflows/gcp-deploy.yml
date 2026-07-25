@@ -1,0 +1,60 @@
+name: Deploy to Google Cloud
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: Optional Artifact Registry image tag
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: neural-blocks-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: auth
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_DEPLOY_SERVICE_ACCOUNT }}
+
+      - uses: google-github-actions/setup-gcloud@v3
+
+      - name: Deploy application, migration job, and worker pool
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_REGION: ${{ vars.GCP_REGION }}
+          GCP_ARTIFACT_REPOSITORY: ${{ vars.GCP_ARTIFACT_REPOSITORY }}
+          GCP_IMAGE_NAME: ${{ vars.GCP_IMAGE_NAME }}
+          GCP_IMAGE_TAG: ${{ inputs.image_tag || github.sha }}
+          GCP_API_SERVICE: ${{ vars.GCP_API_SERVICE }}
+          GCP_WORKER_POOL: ${{ vars.GCP_WORKER_POOL }}
+          GCP_MIGRATION_JOB: ${{ vars.GCP_MIGRATION_JOB }}
+          GCP_RUNTIME_SERVICE_ACCOUNT: ${{ vars.GCP_RUNTIME_SERVICE_ACCOUNT }}
+          GCP_VPC_NETWORK: ${{ vars.GCP_VPC_NETWORK }}
+          GCP_VPC_SUBNET: ${{ vars.GCP_VPC_SUBNET }}
+          GCP_CLOUD_SQL_CONNECTION: ${{ vars.GCP_CLOUD_SQL_CONNECTION }}
+          NBL_PUBLIC_BASE_URL: ${{ vars.NBL_PUBLIC_BASE_URL }}
+          GCP_DATABASE_URL_SECRET: ${{ vars.GCP_DATABASE_URL_SECRET }}
+          GCP_REDIS_URL_SECRET: ${{ vars.GCP_REDIS_URL_SECRET }}
+          GCP_JOB_PAYLOAD_KEY_SECRET: ${{ vars.GCP_JOB_PAYLOAD_KEY_SECRET }}
+          GCP_MFA_KEY_SECRET: ${{ vars.GCP_MFA_KEY_SECRET }}
+          GCP_METRICS_TOKEN_SECRET: ${{ vars.GCP_METRICS_TOKEN_SECRET }}
+          GCP_SMTP_PASSWORD_SECRET: ${{ vars.GCP_SMTP_PASSWORD_SECRET }}
+          NBL_SMTP_HOST: ${{ vars.NBL_SMTP_HOST }}
+          NBL_SMTP_PORT: ${{ vars.NBL_SMTP_PORT }}
+          NBL_SMTP_USER: ${{ vars.NBL_SMTP_USER }}
+          NBL_SMTP_FROM: ${{ vars.NBL_SMTP_FROM }}
+          NBL_SMTP_TLS: ${{ vars.NBL_SMTP_TLS }}
+        run: ./deploy/gcp/deploy.sh

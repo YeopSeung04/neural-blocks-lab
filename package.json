@@ -10,6 +10,7 @@
     "test:api": "python3 python_runner.py server_api_test.py",
     "test:asgi": "python3 python_runner.py asgi_test.py",
     "test:jobs": "python3 python_runner.py job_queue_test.py",
+    "test:worker": "python3 python_runner.py job_worker_test.py",
     "test:migrations": "python3 python_runner.py migration_test.py",
     "test:config": "python3 python_runner.py config_secrets_test.py",
     "test:interop": "python3 python_runner.py lms_interop_test.py",
@@ -18,7 +19,7 @@
     "test:catalog": "node catalog-test.mjs",
     "test:tf-training": "node tf-training-test.mjs",
     "test:system": "python3 python_runner.py server_test.py",
-    "test:all": "npm test && npm run test:data && npm run test:education && npm run test:backend && npm run test:api && npm run test:asgi && npm run test:jobs && npm run test:migrations && npm run test:config && npm run test:interop && npm run test:federation && npm run test:postgres && npm run test:catalog && npm run test:tf-training && npm run test:system",
+    "test:all": "npm test && npm run test:data && npm run test:education && npm run test:backend && npm run test:api && npm run test:asgi && npm run test:jobs && npm run test:worker && npm run test:migrations && npm run test:config && npm run test:interop && npm run test:federation && npm run test:postgres && npm run test:catalog && npm run test:tf-training && npm run test:system",
     "serve": "python3 run_server.py --bind 127.0.0.1 --port 8770"
   },
   "dependencies": {

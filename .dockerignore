@@ -8,3 +8,15 @@ node_modules
 secrets
 *.key
 *.pem
+.github
+deploy
+docs
+.env.example
+README.md
+Caddyfile*
+docker-compose*.yml
+prometheus.yml
+neural-blocks-alerts.yml
+*_test.py
+*-test.mjs
+test.mjs
