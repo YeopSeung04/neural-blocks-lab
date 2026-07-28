@@ -29,6 +29,7 @@
 
 - [플랫폼 운영](platform-operations.md)
 - [클라우드 선택](cloud-deployment-decision.md)
+- [로컬 연산 비용 절감](local-compute-cost-optimization.md)
 - [Google Cloud 배포](../deploy/gcp/README.md)
 
 ### 품질 관리

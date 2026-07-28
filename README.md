@@ -41,6 +41,7 @@ docker compose logs -f app worker
 | [인증과 LMS](docs/identity-and-lms.md) | 이메일 인증, MFA, OIDC, LTI 1.3, NRPS, AGS |
 | [테스트](docs/testing.md) | 전체 검증 명령과 테스트 파일별 범위 |
 | [클라우드 선택](docs/cloud-deployment-decision.md) | Google Cloud와 네이버 클라우드 비교 |
+| [로컬 연산 비용 절감](docs/local-compute-cost-optimization.md) | 사용자 기기 학습과 저비용 클라우드 운영안 |
 | [Google Cloud 배포](deploy/gcp/README.md) | Cloud Run 기반 운영 배포 절차 |
 
 ## 현재 구성
